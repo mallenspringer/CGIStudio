@@ -11,10 +11,12 @@ Direct deterministic 3D animation, cameras, lighting, rigs, and color grading us
 1. **Blender 5.2.3 LTS:** Already installed at `J:\Blender\blender.exe` (configured in `config/studio.defaults.json`).
 2. **`ffmpeg` / `ffprobe`:** Already on `PATH` (`8.1.1`).
 3. **Install & Authenticate Antigravity CLI (`agy`):**
+   In Windows PowerShell 5.1 (download to file first because `install.ps1` is served as `application/octet-stream`):
    ```powershell
-   irm https://antigravity.google/cli/install.ps1 | iex
+   Invoke-WebRequest -UseBasicParsing -Uri "https://antigravity.google/cli/install.ps1" -OutFile "$env:TEMP\agy-install.ps1"
+   powershell -ExecutionPolicy Bypass -File "$env:TEMP\agy-install.ps1"
    ```
-   Then run `agy` once in PowerShell and complete the **Continue with Google** browser sign-in so headless `agy -p` jobs use your Google AI Pro subscription.
+   Open a fresh PowerShell window and run `agy login` (or `agy`) once to complete the **Continue with Google** browser sign-in so headless `agy -p` jobs use your Google AI Pro subscription.
 4. **Shared Plugin & Filmmaking Kit:** Sibling repo at `C:\Users\Michael\Documents\00 - apps\cgi-studio-kit` (registered as a global Antigravity plugin and linkable in Blender via **Preferences → File Paths → Script Directories**).
 
 ---

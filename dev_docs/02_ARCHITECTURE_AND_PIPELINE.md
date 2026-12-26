@@ -45,7 +45,14 @@
    - Returns `202 Accepted` in `<200ms` so the director keeps scrubbing `Shot 04` & `Shot 05` immediately.
 4. **Agent Worker** picks up `agent_annotate`:
    - Builds a structured prompt referencing `cgi-direct` skill, `packet.json`, `annotated_frame.png`, target `shot.json` + `render_shot_03.py`, and each selected plugin's `AGENT_API.md`.
-   - Invokes `agy -p "<prompt>" --output-format json` (with working directory set to the local project and access to `cgi-studio-kit`).
+   - Invokes verified `agy` CLI (`v1.6.4`, `C:\Users\Michael\AppData\Local\agy\bin\agy.exe`) via `subprocess.Popen(..., shell=False)` with:
+     - `cwd=<local_project_root>`
+     - `--add-dir "C:\Users\Michael\Documents\00 - apps\cgi-studio-kit"` (grants workspace access to shared plugins/docs in the same turn)
+     - `-p "<prompt>"`
+     - `--output-format stream-json` (live NDJSON progress/tool streaming to Queue WebSocket)
+     - `--mode accept-edits` (or `--dangerously-skip-permissions` when running unattended renders)
+     - `--print-timeout 600s` (prevents hung agent processes)
+     - `--conversation <id>` (for multi-turn Director Chat continuity)
    - Streams agent logs over WebSocket to the Queue Drawer.
    - Upon success, automatically enqueues `render_shot` (`tier = blocking`, `target_key = "shot:shot_03"`).
 5. **Blender Render Worker** picks up `render_shot`:

@@ -5,7 +5,7 @@
     "ffmpeg_exe": "ffmpeg",
     "ffprobe_exe": "ffprobe",
     "godot_console_exe": "C:\\Tools\\Godot\\Godot_console.exe",
-    "agy_cli_exe": "agy",
+    "agy_cli_exe": "C:\\Users\\Michael\\AppData\\Local\\agy\\bin\\agy.exe",
     "cgi_studio_kit_root": "C:\\Users\\Michael\\Documents\\00 - apps\\cgi-studio-kit",
     "projects_root": "~/CGIProjects"
   },
