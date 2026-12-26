@@ -17,6 +17,8 @@ import ModelView from "./components/ModelView";
 import NleView from "./components/NleView";
 import type {
   AnnotationPacket,
+  AudioAnalysis,
+  AudioTrackRef,
   ChatMessage,
   ExportItem,
   JobRecord,
@@ -24,6 +26,7 @@ import type {
   PluginSmokeTestResult,
   ProjectSpec,
   RenderTierConfig,
+  VoiceStatusResponse,
   WsJobEvent,
 } from "./contracts";
 
@@ -52,6 +55,8 @@ export default function App() {
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [assetCacheBust, setAssetCacheBust] = useState<Record<string, string>>({});
   const [shotCacheBust, setShotCacheBust] = useState<Record<string, string>>({});
+  const [audioAnalyses, setAudioAnalyses] = useState<Record<string, AudioAnalysis>>({});
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatusResponse | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -60,10 +65,11 @@ export default function App() {
   const loadStatus = async () => {
     setError(null);
     try {
-      const [tRes, pRes, prRes] = await Promise.all([
+      const [tRes, pRes, prRes, vRes] = await Promise.all([
         fetch("/api/config/tiers"),
         fetch("/api/plugins"),
         fetch("/api/projects"),
+        fetch("/api/voice/status"),
       ]);
       if (!tRes.ok || !pRes.ok || !prRes.ok) {
         throw new Error(`Daemon returned HTTP ${tRes.status}/${pRes.status}/${prRes.status}`);
@@ -73,6 +79,7 @@ export default function App() {
       const projectList = (await prRes.json()) as ProjectSpec[];
       setProjects(projectList);
       setActiveProjectId((prev) => prev ?? projectList[0]?.project_id ?? null);
+      if (vRes.ok) setVoiceStatus((await vRes.json()) as VoiceStatusResponse);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Backend daemon unreachable.");
     }
@@ -178,6 +185,36 @@ export default function App() {
           });
         }
         setNotice(`Kit plugins refreshed (${msg.plugins.length} loaded).`);
+      } else if (msg.type === "audio_updated") {
+        setProjects((prev) =>
+          prev.map((p) => {
+            if (p.project_id !== msg.project_id) return p;
+            const exists = p.audio_tracks.some((t) => t.id === msg.track.id);
+            return {
+              ...p,
+              audio_tracks: exists
+                ? p.audio_tracks.map((t) => (t.id === msg.track.id ? msg.track : t))
+                : [...p.audio_tracks, msg.track],
+            };
+          }),
+        );
+        if (msg.analysis) {
+          setAudioAnalyses((prev) => ({ ...prev, [msg.track.id]: msg.analysis! }));
+          setNotice(`Audio analyzed: ${msg.track.name} (${msg.analysis.bpm.toFixed(1)} BPM).`);
+        }
+      } else if (msg.type === "audio_deleted") {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.project_id === msg.project_id
+              ? { ...p, audio_tracks: p.audio_tracks.filter((t) => t.id !== msg.track_id) }
+              : p,
+          ),
+        );
+        setAudioAnalyses((prev) => {
+          const next = { ...prev };
+          delete next[msg.track_id];
+          return next;
+        });
       }
     };
 
@@ -254,6 +291,74 @@ export default function App() {
       return;
     }
     setNotice(`Queued MP4 export (${tier}).`);
+  };
+
+  useEffect(() => {
+    if (!activeProject) {
+      setAudioAnalyses({});
+      return;
+    }
+    for (const track of activeProject.audio_tracks) {
+      if (!track.analysis_path) continue;
+      if (audioAnalyses[track.id]) continue;
+      void fetch(`/api/projects/${activeProject.project_id}/audio/${track.id}/analysis`)
+        .then(async (res) => {
+          if (!res.ok) return;
+          const data = (await res.json()) as AudioAnalysis;
+          setAudioAnalyses((prev) => ({ ...prev, [track.id]: data }));
+        })
+        .catch(() => {});
+    }
+  }, [activeProject, audioAnalyses]);
+
+  const handleUploadAudio = async (file: File) => {
+    if (!activeProjectId) return;
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(`/api/projects/${activeProjectId}/audio/upload`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      setError(`Audio upload failed: ${await res.text()}`);
+      return;
+    }
+    const body = (await res.json()) as { track: AudioTrackRef };
+    setNotice(`Imported '${body.track.name}' — analyzing BPM & waveform...`);
+  };
+
+  const handleGenerateDemoBeat = async () => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/audio/demo-beat`, {
+      method: "POST",
+    });
+    if (!res.ok) {
+      setError(`Demo beat generation failed: ${await res.text()}`);
+      return;
+    }
+    setNotice("Generated Western Demo Beat (96 BPM) — analyzing waveform & beats...");
+  };
+
+  const handleToggleAudioMute = async (trackId: string, muted: boolean) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/audio/${trackId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ muted }),
+    });
+    if (!res.ok) setError(`Audio update failed: ${await res.text()}`);
+  };
+
+  const handleDeleteAudioTrack = async (trackId: string) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/audio/${trackId}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      setError(`Audio delete failed: ${await res.text()}`);
+      return;
+    }
+    setNotice("Removed audio track.");
   };
 
   const handleCancelJob = async (jobId: string) => {
@@ -440,9 +545,15 @@ export default function App() {
                 plugins={plugins.plugins}
                 jobs={jobs}
                 shotCacheBust={shotCacheBust}
+                audioAnalyses={audioAnalyses}
+                voiceStatus={voiceStatus}
                 onRenderShot={handleRenderShot}
                 onRenderAll={handleRenderAll}
                 onExportMp4={handleExportMp4}
+                onUploadAudio={handleUploadAudio}
+                onGenerateDemoBeat={handleGenerateDemoBeat}
+                onToggleAudioMute={handleToggleAudioMute}
+                onDeleteAudioTrack={handleDeleteAudioTrack}
                 onNotify={(m) => {
                   setError(null);
                   setNotice(m);

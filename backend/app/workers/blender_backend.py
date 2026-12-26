@@ -130,8 +130,9 @@ def assemble_project_mp4(
     height: int,
     fps: int = 24,
     ffmpeg_exe: str = "ffmpeg",
+    audio_tracks: list[tuple[Path, float, float]] | None = None,
 ) -> Path:
-    """Concatenate ordered shot clips into a single normalized H.264 MP4 export."""
+    """Concatenate ordered shot clips (and optionally mix audio tracks) into a normalized H.264 MP4."""
     if not clip_paths:
         raise ValueError("Cannot export project MP4 with zero clips.")
 
@@ -142,6 +143,14 @@ def assemble_project_mp4(
     for clip in clip_paths:
         cmd.extend(["-i", str(clip)])
 
+    valid_audio = [
+        (Path(p), float(offset_sec), float(volume))
+        for p, offset_sec, volume in (audio_tracks or [])
+        if Path(p).exists()
+    ]
+    for wav_path, _offset, _vol in valid_audio:
+        cmd.extend(["-i", str(wav_path)])
+
     filter_parts: list[str] = []
     concat_inputs: list[str] = []
     for i in range(len(clip_paths)):
@@ -151,26 +160,32 @@ def assemble_project_mp4(
         )
         concat_inputs.append(f"[v{i}]")
 
-    filter_complex = ";".join(filter_parts) + f";{''.join(concat_inputs)}concat=n={len(clip_paths)}:v=1:a=0[outv]"
-    cmd.extend(
-        [
-            "-filter_complex",
-            filter_complex,
-            "-map",
-            "[outv]",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-crf",
-            "18",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
-            str(out_mp4),
-        ]
-    )
+    filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(clip_paths)}:v=1:a=0[outv]")
+
+    if valid_audio:
+        n_video = len(clip_paths)
+        audio_labels: list[str] = []
+        for idx, (_wav, offset_sec, volume) in enumerate(valid_audio):
+            delay_ms = int(round(max(0.0, offset_sec) * 1000.0))
+            chain = f"[{n_video + idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={volume:.4f}"
+            if delay_ms > 0:
+                chain += f",adelay={delay_ms}|{delay_ms}"
+            out_label = "[outa]" if len(valid_audio) == 1 else f"[a{idx}]"
+            filter_parts.append(f"{chain}{out_label}")
+            audio_labels.append(out_label)
+        if len(valid_audio) > 1:
+            filter_parts.append(
+                f"{''.join(audio_labels)}amix=inputs={len(valid_audio)}:duration=longest:dropout_transition=0[outa]"
+            )
+
+    filter_complex = ";".join(filter_parts)
+    cmd.extend(["-filter_complex", filter_complex, "-map", "[outv]"])
+    if valid_audio:
+        cmd.extend(["-map", "[outa]"])
+    cmd.extend(["-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p"])
+    if valid_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "192k", "-shortest"])
+    cmd.extend(["-movflags", "+faststart", str(out_mp4)])
     proc = subprocess.run(cmd, shell=False, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg concat export failed ({proc.returncode}): {proc.stderr.strip()}")

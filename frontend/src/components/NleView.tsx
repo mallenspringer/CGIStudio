@@ -4,6 +4,8 @@ import {
   Circle,
   Download,
   Film,
+  Mic,
+  MicOff,
   Pause,
   PenLine,
   Pencil,
@@ -17,11 +19,12 @@ import {
   StepForward,
   Trash2,
   Undo2,
-  Volume2,
   X,
 } from "lucide-react";
+import AudioTrackRow from "./AudioTrackRow";
 import type {
   AnnotationPacket,
+  AudioAnalysis,
   DrawnStroke,
   JobRecord,
   PluginManifest,
@@ -29,6 +32,8 @@ import type {
   SelectedPluginRef,
   ShotSummary,
   StrokeTool,
+  VoiceStatusResponse,
+  VoiceTranscribeResponse,
 } from "../contracts";
 
 interface NleViewProps {
@@ -38,9 +43,15 @@ interface NleViewProps {
   plugins: PluginManifest[];
   jobs: JobRecord[];
   shotCacheBust: Record<string, string>;
+  audioAnalyses: Record<string, AudioAnalysis>;
+  voiceStatus: VoiceStatusResponse | null;
   onRenderShot: (shotId: string, tier: string) => Promise<void>;
   onRenderAll: (tier: string) => Promise<void>;
   onExportMp4: (tier: string) => Promise<void>;
+  onUploadAudio: (file: File) => Promise<void>;
+  onGenerateDemoBeat: () => Promise<void>;
+  onToggleAudioMute: (trackId: string, muted: boolean) => Promise<void>;
+  onDeleteAudioTrack: (trackId: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -128,9 +139,15 @@ export default function NleView({
   plugins,
   jobs,
   shotCacheBust,
+  audioAnalyses,
+  voiceStatus,
   onRenderShot,
   onRenderAll,
   onExportMp4,
+  onUploadAudio,
+  onGenerateDemoBeat,
+  onToggleAudioMute,
+  onDeleteAudioTrack,
   onNotify,
 }: NleViewProps) {
   const orderedShots = useMemo(
@@ -163,13 +180,75 @@ export default function NleView({
   const [selectedPluginIds, setSelectedPluginIds] = useState<string[]>([]);
   const [authorPlugin, setAuthorPlugin] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [transcribing, setTranscribing] = useState(false);
+  const [voiceTranscript, setVoiceTranscript] = useState<string | null>(null);
+  const [voiceRelPath, setVoiceRelPath] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const playheadRef = useRef<HTMLDivElement | null>(null);
   const globalSecRef = useRef(0);
   const autoAdvanceRef = useRef(false);
   const activeStrokeRef = useRef<DrawnStroke | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<number | null>(null);
+  const speechRecRef = useRef<{ stop: () => void } | null>(null);
+  const speechDraftRef = useRef<string>("");
+
+  const primaryAudioTrack = useMemo(
+    () => project.audio_tracks.find((t) => !t.muted) ?? null,
+    [project.audio_tracks],
+  );
+  const primaryAudioSrc = useMemo(() => {
+    if (!primaryAudioTrack) return null;
+    return `/api/projects/${project.project_id}/files/${primaryAudioTrack.wav_path}`;
+  }, [project.project_id, primaryAudioTrack]);
+
+  useEffect(() => {
+    if (audioRef.current && primaryAudioTrack) {
+      audioRef.current.volume = Math.max(0, Math.min(1, primaryAudioTrack.volume ?? 1));
+    }
+  }, [primaryAudioTrack]);
+
+  const syncAudioToGlobal = useCallback(
+    (gSec: number, shouldPlay?: boolean) => {
+      const audio = audioRef.current;
+      if (!audio || !primaryAudioTrack) return;
+      const target = Math.max(0, gSec - (primaryAudioTrack.offset_sec ?? 0));
+      if (Math.abs(audio.currentTime - target) > 0.08) {
+        try {
+          audio.currentTime = target;
+        } catch {
+          // Ignore seek before metadata loaded
+        }
+      }
+      if (shouldPlay === true) {
+        void audio.play().catch(() => {});
+      } else if (shouldPlay === false) {
+        audio.pause();
+      }
+    },
+    [primaryAudioTrack],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current !== null) window.clearInterval(recordTimerRef.current);
+      if (mediaStreamRef.current) {
+        for (const t of mediaStreamRef.current.getTracks()) t.stop();
+      }
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
 
   const selectedShot: ShotSummary | null =
     orderedShots.find((s) => s.id === selectedShotId) ?? orderedShots[0] ?? null;
@@ -270,18 +349,21 @@ export default function NleView({
       setAnnotating(false);
       setViewingAnnotation(null);
       void video.play();
+      syncAudioToGlobal(globalSecRef.current, true);
       setPlaying(true);
     } else {
       video.pause();
+      audioRef.current?.pause();
       setPlaying(false);
     }
-  }, [videoSrc]);
+  }, [videoSrc, syncAudioToGlobal]);
 
   const enterAnnotateMode = useCallback(() => {
     const next = !annotating;
     setViewingAnnotation(null);
     if (next && videoRef.current && !videoRef.current.paused) {
       videoRef.current.pause();
+      audioRef.current?.pause();
       setPlaying(false);
     }
     setAnnotating(next);
@@ -293,12 +375,15 @@ export default function NleView({
       const video = videoRef.current;
       if (!video) return;
       video.pause();
+      audioRef.current?.pause();
       setPlaying(false);
       setViewingAnnotation(null);
       const next = Math.max(0, Math.min(video.duration || 999, video.currentTime + delta / project.fps));
       video.currentTime = next;
+      const meta = selectedShot ? shotOffsets.map.get(selectedShot.id) : null;
+      if (meta) syncAudioToGlobal(meta.startSec + next, false);
     },
-    [project.fps],
+    [project.fps, selectedShot, shotOffsets, syncAudioToGlobal],
   );
 
   const jumpShot = useCallback(
@@ -306,16 +391,20 @@ export default function NleView({
       if (!selectedShot) return;
       const idx = orderedShots.findIndex((s) => s.id === selectedShot.id);
       const nextIdx = Math.max(0, Math.min(orderedShots.length - 1, idx + dir));
+      const nextShot = orderedShots[nextIdx];
       setViewingAnnotation(null);
-      setSelectedShotId(orderedShots[nextIdx].id);
+      setSelectedShotId(nextShot.id);
+      const meta = shotOffsets.map.get(nextShot.id);
+      if (meta) syncAudioToGlobal(meta.startSec, playing);
       autoAdvanceRef.current = playing;
     },
-    [orderedShots, selectedShot, playing],
+    [orderedShots, selectedShot, playing, shotOffsets, syncAudioToGlobal],
   );
 
   const seekGlobalTime = useCallback(
     (targetGlobalSec: number) => {
       const clamped = Math.max(0, Math.min(shotOffsets.totalSec, targetGlobalSec));
+      syncAudioToGlobal(clamped, playing);
       for (const s of orderedShots) {
         const meta = shotOffsets.map.get(s.id);
         if (!meta) continue;
@@ -331,7 +420,7 @@ export default function NleView({
         }
       }
     },
-    [orderedShots, shotOffsets],
+    [orderedShots, shotOffsets, playing, syncAudioToGlobal],
   );
 
   useEffect(() => {
@@ -366,6 +455,7 @@ export default function NleView({
       autoAdvanceRef.current = true;
       setSelectedShotId(orderedShots[idx + 1].id);
     } else {
+      audioRef.current?.pause();
       setPlaying(false);
     }
   };
@@ -377,6 +467,8 @@ export default function NleView({
     if (autoAdvanceRef.current) {
       autoAdvanceRef.current = false;
       void video.play();
+      const meta = selectedShot ? shotOffsets.map.get(selectedShot.id) : null;
+      if (meta) syncAudioToGlobal(meta.startSec + (video.currentTime || 0), true);
       setPlaying(true);
     }
   };
@@ -418,6 +510,129 @@ export default function NleView({
     ? Math.max(0, Math.floor((displayGlobalSec - currentShotMeta.startSec) * project.fps + 0.0001))
     : 0;
 
+  const handleToggleVoiceRecord = async () => {
+    if (recording) {
+      mediaRecorderRef.current?.stop();
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      onNotify("Voice recording is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      recordedChunksRef.current = [];
+      speechDraftRef.current = "";
+
+      // Optional browser SpeechRecognition fallback when local whisper.cpp is not yet installed
+      if (voiceStatus && !voiceStatus.available) {
+        const w = window as unknown as {
+          SpeechRecognition?: new () => {
+            continuous: boolean;
+            interimResults: boolean;
+            lang: string;
+            onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+            start: () => void;
+            stop: () => void;
+          };
+          webkitSpeechRecognition?: new () => {
+            continuous: boolean;
+            interimResults: boolean;
+            lang: string;
+            onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
+            start: () => void;
+            stop: () => void;
+          };
+        };
+        const SpeechCtor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+        if (SpeechCtor) {
+          try {
+            const rec = new SpeechCtor();
+            rec.continuous = true;
+            rec.interimResults = true;
+            rec.lang = "en-US";
+            rec.onresult = (ev) => {
+              let full = "";
+              for (let i = 0; i < ev.results.length; i++) {
+                full += ev.results[i][0].transcript + " ";
+              }
+              speechDraftRef.current = full.trim();
+            };
+            rec.start();
+            speechRecRef.current = rec;
+          } catch {
+            speechRecRef.current = null;
+          }
+        }
+      }
+
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        if (recordTimerRef.current !== null) {
+          window.clearInterval(recordTimerRef.current);
+          recordTimerRef.current = null;
+        }
+        try {
+          speechRecRef.current?.stop();
+        } catch {
+          // ignore
+        }
+        speechRecRef.current = null;
+        for (const t of stream.getTracks()) t.stop();
+        mediaStreamRef.current = null;
+        setRecording(false);
+        setRecordingSec(0);
+
+        const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        if (blob.size === 0) return;
+
+        setTranscribing(true);
+        try {
+          const form = new FormData();
+          form.append("file", blob, "voice_note.webm");
+          const res = await fetch(`/api/projects/${project.project_id}/voice/transcribe`, {
+            method: "POST",
+            body: form,
+          });
+          if (!res.ok) throw new Error(await res.text());
+          const body = (await res.json()) as VoiceTranscribeResponse;
+          if (body.voice_rel_path) setVoiceRelPath(body.voice_rel_path);
+          if (body.succeeded && body.transcript.trim()) {
+            const text = body.transcript.trim();
+            setVoiceTranscript(text);
+            setInstruction((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+            onNotify(`Transcribed via ${body.engine}.`);
+          } else if (speechDraftRef.current.trim()) {
+            const text = speechDraftRef.current.trim();
+            setVoiceTranscript(text);
+            setInstruction((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+            onNotify("Used browser speech draft. Install local whisper.cpp with tools/install_whisper.ps1.");
+          } else {
+            onNotify(body.error || "whisper.cpp not installed. Run tools/install_whisper.ps1.");
+          }
+        } catch (err) {
+          onNotify(`Voice transcription failed: ${err instanceof Error ? err.message : String(err)}`);
+        } finally {
+          setTranscribing(false);
+        }
+      };
+
+      recorder.start();
+      setRecording(true);
+      setRecordingSec(0);
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordingSec((s) => s + 1);
+      }, 1000);
+    } catch (err) {
+      onNotify(`Microphone access failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const handleQueueAnnotation = async () => {
     if (!selectedShot) return;
     setSubmitting(true);
@@ -445,11 +660,15 @@ export default function NleView({
           author_plugin_request: authorPlugin,
           requested_render_tier: activeTier,
           auto_render: true,
+          voice_transcript: voiceTranscript,
+          voice_rel_path: voiceRelPath,
         }),
       });
       if (!res.ok) throw new Error(await res.text());
       setStrokes([]);
       setInstruction("");
+      setVoiceTranscript(null);
+      setVoiceRelPath(null);
       setAuthorPlugin(false);
       setAnnotating(false);
       onNotify(`Queued annotation on ${selectedShot.id} (frame ${frameInShot}). Keep scrubbing!`);
@@ -462,6 +681,7 @@ export default function NleView({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-zinc-950">
+      {primaryAudioSrc && <audio ref={audioRef} src={primaryAudioSrc} preload="auto" className="hidden" />}
       {/* Main Video Stage + Overlay */}
       <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black p-4">
         {videoSrc ? (
@@ -520,10 +740,23 @@ export default function NleView({
         {viewingAnnotation && !annotating && (
           <div className="absolute inset-x-4 top-3 mx-auto flex max-w-xl items-center justify-between gap-3 rounded border border-red-500/60 bg-zinc-950/90 px-3 py-2 text-xs text-zinc-100 shadow-xl">
             <div className="min-w-0">
-              <div className="font-mono text-[10px] text-red-300">
-                {viewingAnnotation.shot_id} · Fr {viewingAnnotation.frame_in_shot}
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-red-300">
+                <span>
+                  {viewingAnnotation.shot_id} · Fr {viewingAnnotation.frame_in_shot}
+                </span>
+                {viewingAnnotation.audio_beat_context && (
+                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[9px] text-amber-200">
+                    {String(viewingAnnotation.audio_beat_context.bpm ?? "")} BPM · Beat Fr{" "}
+                    {String(viewingAnnotation.audio_beat_context.nearest_beat_frame_in_shot ?? "?")}
+                  </span>
+                )}
               </div>
               <div className="truncate">{viewingAnnotation.instruction_text || "(drawn markup only)"}</div>
+              {viewingAnnotation.voice_transcript && (
+                <div className="truncate font-mono text-[10px] text-cyan-300">
+                  Mic: {viewingAnnotation.voice_transcript}
+                </div>
+              )}
             </div>
             <button
               type="button"
@@ -588,6 +821,28 @@ export default function NleView({
             </div>
 
             <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={transcribing}
+                onClick={() => void handleToggleVoiceRecord()}
+                className={`flex shrink-0 items-center gap-1 rounded border px-2.5 py-1.5 text-xs font-medium ${
+                  recording
+                    ? "animate-pulse border-red-400 bg-red-600 text-white"
+                    : "border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+                } disabled:opacity-50`}
+                title={
+                  voiceStatus?.available
+                    ? "Record local voice note (whisper.cpp)"
+                    : "Record voice note (uses browser draft until tools/install_whisper.ps1 is run)"
+                }
+              >
+                {recording ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5 text-cyan-300" />}
+                {recording
+                  ? `00:${String(recordingSec).padStart(2, "0")}`
+                  : transcribing
+                    ? "..."
+                    : "Voice"}
+              </button>
               <input
                 type="text"
                 value={instruction}
@@ -611,6 +866,25 @@ export default function NleView({
                 Queue Note
               </button>
             </div>
+            {(voiceTranscript || voiceRelPath) && (
+              <div className="mt-1.5 flex items-center gap-2 rounded border border-cyan-500/40 bg-cyan-950/40 px-2 py-1 text-[10px] text-cyan-200">
+                <Mic className="h-3 w-3 shrink-0" />
+                <span className="truncate">
+                  Voice note attached: {voiceTranscript ?? "(audio saved, no transcript)"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setVoiceTranscript(null);
+                    setVoiceRelPath(null);
+                  }}
+                  className="ml-auto rounded p-0.5 hover:bg-cyan-900/60"
+                  title="Remove voice note"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
 
             <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
               <span className="text-zinc-500">Plugins:</span>
@@ -869,14 +1143,15 @@ export default function NleView({
             </div>
 
             {/* Row 5: AUDIO */}
-            <div className="flex h-8 items-center gap-2">
-              <span className="flex w-[68px] shrink-0 items-center gap-1 font-mono text-[10px] font-semibold tracking-wider text-zinc-400">
-                <Volume2 className="h-3 w-3" /> AUDIO
-              </span>
-              <div className="flex h-full flex-1 items-center rounded border border-dashed border-zinc-800 bg-zinc-900/50 px-2 font-mono text-[10px] text-zinc-500">
-                Waveform &amp; beat-sync track (M6)
-              </div>
-            </div>
+            <AudioTrackRow
+              tracks={project.audio_tracks}
+              analyses={audioAnalyses}
+              totalSec={shotOffsets.totalSec}
+              onUploadAudio={onUploadAudio}
+              onGenerateDemoBeat={onGenerateDemoBeat}
+              onToggleMute={onToggleAudioMute}
+              onDeleteTrack={onDeleteAudioTrack}
+            />
           </div>
         </div>
       </div>

@@ -15,6 +15,8 @@ class PathsConfig(BaseModel):
     ffprobe_exe: str = "ffprobe"
     godot_console_exe: str = "Godot_console.exe"
     agy_cli_exe: str = "agy"
+    whisper_cli_exe: str = "whisper-cli"
+    whisper_model_path: str = "tools/whisper/ggml-base.en.bin"
     cgi_studio_kit_root: str
     projects_root: str = "~/CGIProjects"
 

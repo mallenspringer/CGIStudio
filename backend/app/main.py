@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -19,6 +19,8 @@ from pydantic import BaseModel, Field
 from .config import RenderTierConfig, StudioConfig, default_repo_root, load_studio_config
 from .contracts import (
     AnnotationPacket,
+    AudioAnalysis,
+    AudioTrackRef,
     DrawnStroke,
     JobKind,
     JobRecord,
@@ -36,11 +38,18 @@ from .services.annotation_service import (
     save_asset_snapshot_annotation,
     save_shot_annotation,
 )
+from .services.audio_service import (
+    build_audio_beat_context,
+    generate_demo_western_beat_wav,
+    import_audio_bytes,
+    sanitize_track_id,
+)
 from .services.crow_saloon_seeder import seed_crow_in_the_saloon
 from .services.job_runner import EventHub, JobHandler, JobManager
 from .services.plugin_discovery import PluginDiscoveryResult, PluginDiscoveryService
 from .services.plugin_validator import PluginSmokeTestResult, smoke_test_blender_plugin
 from .services.project_store import ProjectStore
+from .services.voice_service import get_voice_status, transcribe_audio_file
 
 
 _MIME_MAP = {
@@ -52,6 +61,9 @@ _MIME_MAP = {
     ".jpeg": "image/jpeg",
     ".json": "application/json",
     ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+    ".flac": "audio/flac",
     ".webm": "video/webm",
 }
 
@@ -88,6 +100,15 @@ class ShotAnnotationRequest(BaseModel):
     snapshot_data_url: str | None = None
     auto_render: bool = True
     max_frames: int | None = None
+    voice_transcript: str | None = None
+    voice_rel_path: str | None = None
+
+
+class UpdateAudioTrackRequest(BaseModel):
+    name: str | None = None
+    offset_sec: float | None = None
+    volume: float | None = Field(default=None, ge=0.0, le=2.0)
+    muted: bool | None = None
 
 
 class DirectorChatRequest(BaseModel):
@@ -183,19 +204,40 @@ def create_app(
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        voice_info = get_voice_status(
+            cfg.paths.whisper_cli_exe,
+            cfg.paths.whisper_model_path,
+            default_repo_root(),
+        )
         return {
             "status": "ok",
             "app": "CGIStudio",
             "milestone": "M0",
-            "capabilities": ["projects", "plugins", "job_queue", "websocket"],
+            "capabilities": ["projects", "plugins", "job_queue", "websocket", "audio", "voice"],
             "tools": {
                 "blender": _check_executable(cfg.paths.blender_exe),
                 "ffmpeg": _check_executable(cfg.paths.ffmpeg_exe),
                 "ffprobe": _check_executable(cfg.paths.ffprobe_exe),
                 "agy": _check_executable(cfg.paths.agy_cli_exe),
+                "whisper_cli": {
+                    "path": voice_info["whisper_cli_path"],
+                    "available": voice_info["whisper_cli_available"],
+                },
+                "whisper_model": {
+                    "path": voice_info["whisper_model_path"],
+                    "available": voice_info["whisper_model_available"],
+                },
                 "cgi_studio_kit": {"path": str(resolved_kit_root), "available": resolved_kit_root.exists()},
             },
         }
+
+    @app.get("/api/voice/status")
+    def voice_status() -> dict[str, Any]:
+        return get_voice_status(
+            cfg.paths.whisper_cli_exe,
+            cfg.paths.whisper_model_path,
+            default_repo_root(),
+        )
 
     @app.get("/api/config/tiers")
     def get_tiers() -> dict[str, RenderTierConfig]:
@@ -460,6 +502,36 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Shot '{req.shot_id}' not found.")
 
         pdir = project_store.project_dir(project_id)
+        ordered_shots = sorted(project.shots, key=lambda s: (s.order, s.id))
+        shot_start_frames = 0
+        for s in ordered_shots:
+            if s.id == shot.id:
+                break
+            shot_start_frames += s.duration_frames
+        shot_start_sec = shot_start_frames / float(max(1, project.fps))
+        shot_duration_sec = shot.duration_frames / float(max(1, project.fps))
+        audio_beat_context = build_audio_beat_context(
+            project_dir=pdir,
+            project=project,
+            global_timecode_sec=req.global_timecode_sec,
+            shot_start_sec=shot_start_sec,
+            shot_duration_sec=shot_duration_sec,
+            fps=project.fps,
+        )
+
+        voice_source_path: Path | None = None
+        if req.voice_rel_path:
+            try:
+                candidate = project_store.resolve_project_file(project_id, req.voice_rel_path)
+                if candidate.exists():
+                    voice_source_path = candidate
+            except ValueError:
+                pass
+
+        effective_instruction = req.instruction_text
+        if not effective_instruction.strip() and req.voice_transcript and req.voice_transcript.strip():
+            effective_instruction = req.voice_transcript.strip()
+
         try:
             packet = save_shot_annotation(
                 project_dir=pdir,
@@ -469,7 +541,7 @@ def create_app(
                 frame_in_shot=req.frame_in_shot,
                 timecode_in_shot_sec=req.timecode_in_shot_sec,
                 global_timecode_sec=req.global_timecode_sec,
-                instruction_text=req.instruction_text,
+                instruction_text=effective_instruction,
                 strokes=req.drawn_strokes_json,
                 selected_plugins=req.selected_plugins,
                 author_plugin_request=req.author_plugin_request,
@@ -477,6 +549,9 @@ def create_app(
                 fps=project.fps,
                 ffmpeg_exe=cfg.paths.ffmpeg_exe,
                 snapshot_data_url=req.snapshot_data_url,
+                voice_transcript=req.voice_transcript,
+                voice_source_path=voice_source_path,
+                audio_beat_context=audio_beat_context,
             )
         except FileNotFoundError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -506,6 +581,220 @@ def create_app(
             priority=40,
         )
         return {"annotation": packet.model_dump(), "job": job.model_dump()}
+
+    # --- Audio Tracks & Local Voice Transcription (M6) ---
+
+    def _save_project_atomic(pdir: Path, proj: ProjectSpec) -> None:
+        pj = pdir / "project.json"
+        tmp = pj.with_suffix(".json.tmp")
+        tmp.write_text(proj.model_dump_json(indent=2), encoding="utf-8")
+        tmp.replace(pj)
+
+    @app.post("/api/projects/{project_id}/audio/upload", status_code=202)
+    async def upload_audio_track(
+        project_id: str,
+        file: UploadFile = File(...),
+        name: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="Uploaded audio file is empty.")
+
+        pdir = project_store.project_dir(project_id)
+        try:
+            track = import_audio_bytes(
+                project_dir=pdir,
+                data=data,
+                original_filename=file.filename or "audio.wav",
+                name=name,
+                ffmpeg_exe=cfg.paths.ffmpeg_exe,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        project.audio_tracks.append(track)
+        _save_project_atomic(pdir, project)
+        event_hub.publish(
+            project_id,
+            {"type": "audio_updated", "project_id": project_id, "track": track.model_dump(), "analysis": None},
+        )
+        runner = job_manager.get_runner(project_id)
+        job = runner.enqueue(
+            kind="analyze_audio",
+            target_key=f"audio:{track.id}",
+            payload={"track_id": track.id},
+            priority=45,
+        )
+        return {"track": track.model_dump(), "job": job.model_dump()}
+
+    @app.post("/api/projects/{project_id}/audio/demo-beat", status_code=202)
+    def generate_demo_beat(project_id: str) -> dict[str, Any]:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        pdir = project_store.project_dir(project_id)
+        tid = sanitize_track_id("western_demo_beat")
+        out_wav = pdir / "audio" / f"{tid}.wav"
+        generate_demo_western_beat_wav(out_wav, duration_sec=18.0, bpm=96.0)
+        track = AudioTrackRef(
+            id=tid,
+            name="Western Demo Beat (96 BPM)",
+            wav_path=f"audio/{tid}.wav",
+            duration_sec=18.0,
+        )
+        project.audio_tracks.append(track)
+        _save_project_atomic(pdir, project)
+        event_hub.publish(
+            project_id,
+            {"type": "audio_updated", "project_id": project_id, "track": track.model_dump(), "analysis": None},
+        )
+        runner = job_manager.get_runner(project_id)
+        job = runner.enqueue(
+            kind="analyze_audio",
+            target_key=f"audio:{track.id}",
+            payload={"track_id": track.id},
+            priority=45,
+        )
+        return {"track": track.model_dump(), "job": job.model_dump()}
+
+    @app.get("/api/projects/{project_id}/audio/{track_id}/analysis", response_model=AudioAnalysis)
+    def get_audio_analysis(project_id: str, track_id: str) -> AudioAnalysis:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        track = next((t for t in project.audio_tracks if t.id == track_id), None)
+        if track is None or not track.analysis_path:
+            raise HTTPException(status_code=404, detail=f"Analysis not found for track '{track_id}'.")
+        analysis_file = project_store.project_dir(project_id) / track.analysis_path
+        if not analysis_file.exists():
+            raise HTTPException(status_code=404, detail=f"Analysis file missing for track '{track_id}'.")
+        return AudioAnalysis.model_validate_json(analysis_file.read_text(encoding="utf-8"))
+
+    @app.patch("/api/projects/{project_id}/audio/{track_id}", response_model=AudioTrackRef)
+    def update_audio_track(project_id: str, track_id: str, req: UpdateAudioTrackRequest) -> AudioTrackRef:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        updates = req.model_dump(exclude_none=True)
+        updated: AudioTrackRef | None = None
+        new_tracks: list[AudioTrackRef] = []
+        for t in project.audio_tracks:
+            if t.id == track_id:
+                updated = t.model_copy(update=updates)
+                new_tracks.append(updated)
+            else:
+                new_tracks.append(t)
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Audio track '{track_id}' not found.")
+
+        project.audio_tracks = new_tracks
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+
+        analysis_dump = None
+        if updated.analysis_path and (pdir / updated.analysis_path).exists():
+            try:
+                analysis_dump = json.loads((pdir / updated.analysis_path).read_text(encoding="utf-8"))
+            except Exception:
+                analysis_dump = None
+        event_hub.publish(
+            project_id,
+            {
+                "type": "audio_updated",
+                "project_id": project_id,
+                "track": updated.model_dump(),
+                "analysis": analysis_dump,
+            },
+        )
+        return updated
+
+    @app.delete("/api/projects/{project_id}/audio/{track_id}")
+    def delete_audio_track(project_id: str, track_id: str) -> dict[str, Any]:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        target = next((t for t in project.audio_tracks if t.id == track_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Audio track '{track_id}' not found.")
+
+        pdir = project_store.project_dir(project_id)
+        for rel in (target.wav_path, target.analysis_path):
+            if rel:
+                f = pdir / rel
+                if f.exists():
+                    f.unlink(missing_ok=True)
+        project.audio_tracks = [t for t in project.audio_tracks if t.id != track_id]
+        _save_project_atomic(pdir, project)
+        event_hub.publish(
+            project_id,
+            {"type": "audio_deleted", "project_id": project_id, "track_id": track_id},
+        )
+        return {"deleted": True, "track_id": track_id}
+
+    @app.post("/api/projects/{project_id}/voice/transcribe")
+    async def transcribe_voice_endpoint(
+        project_id: str,
+        file: UploadFile = File(...),
+    ) -> dict[str, Any]:
+        try:
+            pdir = project_store.project_dir(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not (pdir / "project.json").exists():
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="Uploaded voice recording is empty.")
+
+        drafts_dir = pdir / "audio" / "voice_drafts"
+        drafts_dir.mkdir(parents=True, exist_ok=True)
+        ext = Path(file.filename or "note.webm").suffix.lower()
+        if ext not in (".wav", ".webm", ".ogg", ".mp3", ".m4a"):
+            ext = ".webm"
+        fname = f"voice_{uuid.uuid4().hex[:10]}{ext}"
+        saved_path = drafts_dir / fname
+        saved_path.write_bytes(data)
+        rel_path = f"audio/voice_drafts/{fname}"
+
+        res = transcribe_audio_file(
+            audio_path=saved_path,
+            whisper_cli_exe=cfg.paths.whisper_cli_exe,
+            whisper_model_path=cfg.paths.whisper_model_path,
+            repo_root=default_repo_root(),
+            ffmpeg_exe=cfg.paths.ffmpeg_exe,
+            mock_mode=mock_agy,
+        )
+        return {
+            "succeeded": res.succeeded,
+            "available": res.available,
+            "transcript": res.transcript,
+            "engine": res.engine,
+            "error": res.error,
+            "voice_rel_path": rel_path,
+        }
 
     # --- Director Chat (M4) ---
 

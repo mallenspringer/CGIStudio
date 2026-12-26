@@ -76,6 +76,10 @@ export interface AudioTrackRef {
   wav_path: string;
   analysis_path?: string | null;
   duration_sec?: number | null;
+  bpm?: number | null;
+  offset_sec?: number;
+  volume?: number;
+  muted?: boolean;
 }
 
 export interface ProjectSpec {
@@ -288,6 +292,24 @@ export interface PluginSmokeTestResult {
   error?: string | null;
 }
 
+export interface VoiceStatusResponse {
+  available: boolean;
+  whisper_cli_path?: string | null;
+  whisper_cli_available: boolean;
+  whisper_model_path?: string | null;
+  whisper_model_available: boolean;
+  install_hint: string;
+}
+
+export interface VoiceTranscribeResponse {
+  succeeded: boolean;
+  available: boolean;
+  transcript: string;
+  engine: string;
+  error?: string | null;
+  voice_rel_path?: string | null;
+}
+
 export type WsJobEvent =
   | { type: "snapshot"; project_id: string; jobs: JobRecord[] }
   | { type: "job_enqueued"; project_id: string; job: JobRecord }
@@ -336,4 +358,15 @@ export type WsJobEvent =
       plugins: PluginManifest[];
       errors: { path: string; error: string }[];
       smoke_results: PluginSmokeTestResult[];
+    }
+  | {
+      type: "audio_updated";
+      project_id: string;
+      track: AudioTrackRef;
+      analysis?: AudioAnalysis | null;
+    }
+  | {
+      type: "audio_deleted";
+      project_id: string;
+      track_id: string;
     };

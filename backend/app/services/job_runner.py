@@ -13,8 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from ..config import StudioConfig
-from ..contracts import AssetSpec, JobKind, JobRecord, ProjectSpec, ShotSpec
+from ..config import StudioConfig, default_repo_root
+from ..contracts import AssetSpec, AudioAnalysis, JobKind, JobRecord, ProjectSpec, ShotSpec
 from ..db import GPU_JOB_KINDS, JobQueueStore
 from ..workers.agy_worker import AgyWorker
 from ..workers.blender_backend import (
@@ -23,9 +23,11 @@ from ..workers.blender_backend import (
     extract_shot_thumbnails,
     probe_video,
 )
+from .audio_service import analyze_audio_wav
 from .plugin_discovery import PluginDiscoveryService
 from .plugin_validator import smoke_test_blender_plugin
 from .project_store import ProjectStore
+from .voice_service import transcribe_audio_file
 
 
 ProgressCallback = Callable[[float, str], None]
@@ -441,6 +443,11 @@ class ProjectJobRunner:
                 clips.append(clip_path)
 
             progress_cb(0.25, f"Assembling {len(clips)} shot(s) at {tier.width}x{tier.height}...")
+            active_audio: list[tuple[Path, float, float]] = [
+                (pdir / t.wav_path, t.offset_sec, t.volume)
+                for t in proj.audio_tracks
+                if not t.muted and (pdir / t.wav_path).exists()
+            ]
             ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             out_name = f"{proj.project_id}_{tier_name}_{ts}.mp4"
             out_mp4 = pdir / "exports" / out_name
@@ -451,6 +458,7 @@ class ProjectJobRunner:
                 height=tier.height,
                 fps=proj.fps,
                 ffmpeg_exe=self.config.paths.ffmpeg_exe,
+                audio_tracks=active_audio or None,
             )
             probe = probe_video(out_mp4, self.config.paths.ffprobe_exe)
             rel_export = f"exports/{out_name}"
@@ -529,6 +537,92 @@ class ProjectJobRunner:
                 "content_hash": glb_hash,
             }
 
+        def run_analyze_audio(
+            job: JobRecord,
+            pdir: Path,
+            progress_cb: ProgressCallback,
+            _cancel_event: threading.Event,
+        ) -> dict[str, Any]:
+            payload = json.loads(job.payload_json or "{}")
+            track_id = str(payload["track_id"])
+            project_json = pdir / "project.json"
+            if not project_json.exists():
+                raise FileNotFoundError(f"project.json not found in {pdir}")
+            proj = ProjectSpec.model_validate_json(project_json.read_text(encoding="utf-8"))
+            track = next((t for t in proj.audio_tracks if t.id == track_id), None)
+            if track is None:
+                raise FileNotFoundError(f"Audio track '{track_id}' not found in project.")
+            wav_path = pdir / track.wav_path
+            if not wav_path.exists():
+                raise FileNotFoundError(f"Audio WAV file not found: {wav_path}")
+
+            analysis_rel = f"audio/{track_id}.analysis.json"
+            analysis: AudioAnalysis = analyze_audio_wav(
+                wav_path=wav_path,
+                track_id=track_id,
+                out_json_path=pdir / analysis_rel,
+                fps=proj.fps,
+                ffmpeg_exe=self.config.paths.ffmpeg_exe,
+                progress_cb=progress_cb,
+            )
+            updated_track = track.model_copy(
+                update={
+                    "analysis_path": analysis_rel,
+                    "duration_sec": analysis.duration_sec,
+                    "bpm": analysis.bpm,
+                }
+            )
+            proj.audio_tracks = [
+                updated_track if t.id == track_id else t for t in proj.audio_tracks
+            ]
+            tmp = project_json.with_suffix(".json.tmp")
+            tmp.write_text(proj.model_dump_json(indent=2), encoding="utf-8")
+            tmp.replace(project_json)
+
+            self.event_hub.publish(
+                self.project_id,
+                {
+                    "type": "audio_updated",
+                    "project_id": self.project_id,
+                    "track": updated_track.model_dump(),
+                    "analysis": analysis.model_dump(),
+                },
+            )
+            return {
+                "track_id": track_id,
+                "analysis_path": analysis_rel,
+                "bpm": analysis.bpm,
+                "beat_count": len(analysis.beats_sec),
+                "onset_count": len(analysis.onsets_sec),
+            }
+
+        def run_transcribe_voice(
+            job: JobRecord,
+            pdir: Path,
+            progress_cb: ProgressCallback,
+            _cancel_event: threading.Event,
+        ) -> dict[str, Any]:
+            payload = json.loads(job.payload_json or "{}")
+            audio_rel = str(payload["audio_rel_path"])
+            audio_path = pdir / audio_rel
+            progress_cb(0.25, f"Transcribing voice note {audio_rel}...")
+            res = transcribe_audio_file(
+                audio_path=audio_path,
+                whisper_cli_exe=self.config.paths.whisper_cli_exe,
+                whisper_model_path=self.config.paths.whisper_model_path,
+                repo_root=default_repo_root(),
+                ffmpeg_exe=self.config.paths.ffmpeg_exe,
+                mock_mode=(self._mock_agy or bool(payload.get("mock", False))),
+            )
+            progress_cb(1.0, res.transcript if res.succeeded else (res.error or "Transcription unavailable."))
+            return {
+                "succeeded": res.succeeded,
+                "available": res.available,
+                "transcript": res.transcript,
+                "engine": res.engine,
+                "error": res.error,
+            }
+
         return {
             "agent_annotate": run_agy,
             "agent_chat": run_agy,
@@ -536,6 +630,8 @@ class ProjectJobRunner:
             "render_shot": run_render_shot,
             "build_asset": run_build_asset,
             "export_mp4": run_export_mp4,
+            "analyze_audio": run_analyze_audio,
+            "transcribe_voice": run_transcribe_voice,
         }
 
     def enqueue(

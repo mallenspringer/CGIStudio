@@ -10,6 +10,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from typing import Any
+
 from PIL import Image, ImageDraw
 
 from ..contracts import AnnotationPacket, DrawnStroke, PluginManifest, SelectedPluginRef
@@ -156,10 +158,18 @@ def save_shot_annotation(
     fps: int = 24,
     ffmpeg_exe: str = "ffmpeg",
     snapshot_data_url: str | None = None,
+    voice_transcript: str | None = None,
+    voice_source_path: Path | None = None,
+    audio_beat_context: dict[str, Any] | None = None,
 ) -> AnnotationPacket:
     ann_id = f"ann_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
     ann_dir = project_dir / "annotations" / ann_id
     ann_dir.mkdir(parents=True, exist_ok=True)
+
+    if voice_source_path is not None and voice_source_path.exists():
+        ext = voice_source_path.suffix.lower() or ".webm"
+        dst_ext = ".wav" if ext == ".wav" else ".webm"
+        shutil.copy2(voice_source_path, ann_dir / f"voice{dst_ext}")
 
     clean_path = ann_dir / "clean_frame.png"
     annotated_path = ann_dir / "annotated_frame.png"
@@ -185,11 +195,13 @@ def save_shot_annotation(
         timecode_in_shot_sec=timecode_in_shot_sec,
         global_timecode_sec=global_timecode_sec,
         instruction_text=instruction_text,
+        voice_transcript=voice_transcript,
         drawn_strokes_json=strokes,
         clean_frame_path=f"annotations/{ann_id}/clean_frame.png",
         annotated_frame_path=f"annotations/{ann_id}/annotated_frame.png",
         selected_plugins=selected_plugins,
         author_plugin_request=author_plugin_request,
+        audio_beat_context=audio_beat_context,
         requested_render_tier=requested_render_tier,
         created_at_utc=_utc_now_iso(),
     )
@@ -282,6 +294,26 @@ def build_director_annotation_prompt(
     annotated_img = project_dir / (packet.annotated_frame_path or "")
     clean_img = project_dir / (packet.clean_frame_path or "")
 
+    voice_block = ""
+    if packet.voice_transcript and packet.voice_transcript.strip():
+        voice_block = f"Voice transcript:\n{packet.voice_transcript.strip()}\n\n"
+
+    audio_block = ""
+    if packet.audio_beat_context:
+        ctx = packet.audio_beat_context
+        beat_frames = [
+            f"{b['frame_in_shot']}{'*' if b.get('is_downbeat') else ''}"
+            for b in ctx.get("beats_in_shot", [])
+        ]
+        audio_block = (
+            "Audio & Beat-Sync Context:\n"
+            f"- Track: {ctx.get('track_name')} (BPM: {ctx.get('bpm')})\n"
+            f"- Analysis JSON: {project_dir / str(ctx.get('analysis_path', ''))}\n"
+            f"- Nearest beat frame in shot: {ctx.get('nearest_beat_frame_in_shot')} "
+            f"(delta {ctx.get('distance_to_nearest_beat_sec')}s)\n"
+            f"- Beat frames in shot (* = downbeat): {', '.join(beat_frames) or 'none'}\n\n"
+        )
+
     return (
         f"{skill_note}\n\n"
         f"Execute director annotation `{packet.annotation_id}` for project `{packet.project_id}`.\n"
@@ -290,6 +322,8 @@ def build_director_annotation_prompt(
         f"- Annotated frame (drawn strokes): {annotated_img}\n"
         f"- Clean reference frame: {clean_img}\n\n"
         f"Selected CGI Studio Kit plugins:\n{plugins_block}\n\n"
+        f"{voice_block}"
+        f"{audio_block}"
         f"Director instruction:\n{packet.instruction_text or '(see drawn strokes in annotated frame)'}\n\n"
         "Important: Make minimal, deterministic edits to the spec/script files. "
         "Do NOT run a full blocking video render yourself — CGIStudio automatically queues "

@@ -80,6 +80,10 @@ class AudioTrackRef(BaseModel):
     wav_path: str
     analysis_path: str | None = None
     duration_sec: float | None = Field(default=None, ge=0.0)
+    bpm: float | None = None
+    offset_sec: float = 0.0
+    volume: float = Field(default=1.0, ge=0.0, le=2.0)
+    muted: bool = False
 
 
 class ProjectSpec(BaseModel):
