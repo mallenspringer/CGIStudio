@@ -192,6 +192,49 @@ def apply_shot_plugins_and_render(
     grade_cfg = shot_spec.get("grading", {"look": "AgX - Medium High Contrast", "exposure": 0.0})
     cine_ops.apply_agx_grade(scene, grade_cfg)
 
+    # Set timeline range before running dynamic plugins so animated plugins (e.g. dust motes)
+    # keyframe across the exact shot frame range.
+    fps = int(tier.get("fps", shot_spec.get("fps", 24)))
+    total_frames = int(shot_spec.get("duration_frames", 60))
+    if max_frames is not None and max_frames > 0:
+        total_frames = min(total_frames, int(max_frames))
+    scene.render.fps = fps
+    scene.frame_start = 1
+    scene.frame_end = total_frames
+
+    # Dynamically dispatch any non-cinematography plugin_invocations from cgi-studio-kit
+    import importlib
+    import inspect
+
+    addons_root = Path(kit_root) / "blender_addons"
+    for inv in shot_spec.get("plugin_invocations", []):
+        pid = str(inv.get("plugin_id", ""))
+        oid = str(inv.get("operation_id", ""))
+        if not pid or not oid or pid == "cgi_studio_cinematography":
+            continue
+        manifest_path = addons_root / pid / "manifest.json"
+        if not manifest_path.exists():
+            print(f"PLUGIN_SKIP missing_manifest plugin={pid}")
+            continue
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        op_def = next((o for o in manifest.get("operations", []) if o.get("id") == oid), None)
+        if op_def is None:
+            print(f"PLUGIN_SKIP missing_op plugin={pid} op={oid}")
+            continue
+        mod = importlib.import_module(f"{pid}.ops")
+        fn = getattr(mod, op_def["callable"])
+        params = inv.get("params", {}) or {}
+        sig = inspect.signature(fn)
+        pos_params = [
+            p for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if len(pos_params) >= 3:
+            res = fn(scene, scene.camera, params)
+        else:
+            res = fn(scene, params)
+        print(f"PLUGIN_APPLIED plugin={pid} op={oid} result={res}")
+
     # Render tier configuration (GTX 1660 Ti 6 GB VRAM safe)
     engine = str(tier.get("engine", "BLENDER_EEVEE"))
     try:
@@ -210,14 +253,6 @@ def apply_shot_plugins_and_render(
             scene.cycles.adaptive_threshold = float(tier["adaptive_threshold"])
         scene.cycles.use_denoising = bool(tier.get("use_denoising", True))
 
-    fps = int(tier.get("fps", shot_spec.get("fps", 24)))
-    total_frames = int(shot_spec.get("duration_frames", 60))
-    if max_frames is not None and max_frames > 0:
-        total_frames = min(total_frames, int(max_frames))
-
-    scene.render.fps = fps
-    scene.frame_start = 1
-    scene.frame_end = total_frames
     scene.render.resolution_x = int(tier.get("width", 960))
     scene.render.resolution_y = int(tier.get("height", 540))
     scene.render.resolution_percentage = 100
@@ -226,6 +261,5 @@ def apply_shot_plugins_and_render(
     scene.render.filepath = str(frames_dir / "frame_")
     scene.render.use_file_extension = True
 
-    _ = kit_root
     bpy.ops.render.render(animation=True)
     print(f"SHOT_RENDER_DONE shot={shot_spec.get('shot_id', 'unknown')} frames={total_frames} out={frames_dir}")

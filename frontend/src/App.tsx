@@ -21,6 +21,7 @@ import type {
   ExportItem,
   JobRecord,
   PluginDiscoveryResponse,
+  PluginSmokeTestResult,
   ProjectSpec,
   RenderTierConfig,
   WsJobEvent,
@@ -44,6 +45,8 @@ export default function App() {
   const [chatInput, setChatInput] = useState("");
   const [chatAuthorPlugin, setChatAuthorPlugin] = useState(false);
   const [chatPlugins, setChatPlugins] = useState<string[]>([]);
+  const [smokeResults, setSmokeResults] = useState<Record<string, PluginSmokeTestResult>>({});
+  const [smokeTestingId, setSmokeTestingId] = useState<string | null>(null);
   const [expandedLogJobId, setExpandedLogJobId] = useState<string | null>(null);
   const [jobLogText, setJobLogText] = useState<string>("");
   const [wsConnected, setWsConnected] = useState<boolean>(false);
@@ -165,6 +168,16 @@ export default function App() {
         setChatMessages((prev) =>
           prev.some((m) => m.id === msg.message.id) ? prev : [...prev, msg.message],
         );
+      } else if (msg.type === "plugins_refreshed") {
+        setPlugins({ plugins: msg.plugins, errors: msg.errors });
+        if (msg.smoke_results.length > 0) {
+          setSmokeResults((prev) => {
+            const next = { ...prev };
+            for (const r of msg.smoke_results) next[r.plugin_id] = r;
+            return next;
+          });
+        }
+        setNotice(`Kit plugins refreshed (${msg.plugins.length} loaded).`);
       }
     };
 
@@ -262,6 +275,34 @@ export default function App() {
       setJobLogText(body.log || "(empty log)");
     } else {
       setJobLogText("(failed to load log)");
+    }
+  };
+
+  const handleRefreshPlugins = async () => {
+    const res = await fetch("/api/plugins/refresh", { method: "POST" });
+    if (res.ok) {
+      setPlugins((await res.json()) as PluginDiscoveryResponse);
+      setNotice("Refreshed plugin catalog from cgi-studio-kit.");
+    }
+  };
+
+  const handleSmokeTestPlugin = async (pluginId: string) => {
+    setSmokeTestingId(pluginId);
+    try {
+      const res = await fetch(`/api/plugins/${pluginId}/smoke-test`, { method: "POST" });
+      if (!res.ok) {
+        setError(`Smoke test failed: ${await res.text()}`);
+        return;
+      }
+      const result = (await res.json()) as PluginSmokeTestResult;
+      setSmokeResults((prev) => ({ ...prev, [pluginId]: result }));
+      setNotice(
+        result.passed
+          ? `Plugin '${pluginId}' passed headless Blender smoke test.`
+          : `Plugin '${pluginId}' failed smoke test: ${result.error ?? "see output"}`,
+      );
+    } finally {
+      setSmokeTestingId(null);
     }
   };
 
@@ -599,36 +640,91 @@ export default function App() {
 
               {dockTab === "plugins" && (
                 <div className="space-y-2">
-                  {plugins.plugins.map((pl) => (
-                    <div key={pl.id} className="rounded border border-zinc-800 bg-zinc-950 p-2.5 text-[11px]">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-zinc-100">{pl.name}</span>
-                        <span className="font-mono text-[9px] text-zinc-400">
-                          {pl.engine} · v{pl.version}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-[10px] text-zinc-400">{pl.description}</p>
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {pl.operations.map((op) => (
-                          <span key={op.id} className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300">
-                            {op.id}
+                  <div className="flex items-center gap-1.5 pb-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChatPlugins([]);
+                        setChatAuthorPlugin(true);
+                        setChatInput("Author a new Blender plugin in cgi-studio-kit: ");
+                        setDockTab("chat");
+                      }}
+                      className="flex-1 rounded bg-amber-500 px-2 py-1 text-[10px] font-semibold text-zinc-950 hover:bg-amber-400"
+                    >
+                      + New Plugin
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRefreshPlugins()}
+                      className="rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[10px] text-zinc-200 hover:bg-zinc-700"
+                    >
+                      Refresh
+                    </button>
+                  </div>
+
+                  {plugins.plugins.map((pl) => {
+                    const smoke = smokeResults[pl.id];
+                    return (
+                      <div key={pl.id} className="rounded border border-zinc-800 bg-zinc-950 p-2.5 text-[11px]">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-semibold text-zinc-100">{pl.name}</span>
+                          <span className="font-mono text-[9px] text-zinc-400">
+                            {pl.engine} · v{pl.version}
                           </span>
-                        ))}
+                        </div>
+                        <p className="mt-1 text-[10px] text-zinc-400">{pl.description}</p>
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {pl.categories.map((cat) => (
+                            <span key={cat} className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
+                              {cat}
+                            </span>
+                          ))}
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {pl.operations.map((op) => (
+                            <span key={op.id} className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300">
+                              {op.id}
+                            </span>
+                          ))}
+                        </div>
+                        {smoke && (
+                          <div
+                            className={`mt-2 rounded px-1.5 py-1 font-mono text-[9px] ${
+                              smoke.passed
+                                ? "bg-emerald-950 text-emerald-300"
+                                : "bg-red-950 text-red-300"
+                            }`}
+                          >
+                            {smoke.passed
+                              ? `PASS (${smoke.checked_operations.length} ops${smoke.manual_ui_registered ? ", UI ok" : ""})`
+                              : `FAIL: ${smoke.error ?? "error"}`}
+                          </div>
+                        )}
+                        <div className="mt-2 flex gap-1.5">
+                          <button
+                            type="button"
+                            disabled={smokeTestingId === pl.id}
+                            onClick={() => void handleSmokeTestPlugin(pl.id)}
+                            className="rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-[10px] text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+                          >
+                            {smokeTestingId === pl.id ? "Testing..." : "Smoke Test"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setChatPlugins([pl.id]);
+                              setChatAuthorPlugin(true);
+                              setChatInput(`Revise plugin '${pl.id}': `);
+                              setDockTab("chat");
+                            }}
+                            className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200 hover:bg-amber-500/20"
+                          >
+                            Revise in Chat
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setChatPlugins([pl.id]);
-                          setChatAuthorPlugin(true);
-                          setChatInput(`Revise plugin '${pl.id}': `);
-                          setDockTab("chat");
-                        }}
-                        className="mt-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200 hover:bg-amber-500/20"
-                      >
-                        Revise in Chat
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

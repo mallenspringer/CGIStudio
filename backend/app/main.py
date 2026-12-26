@@ -39,6 +39,7 @@ from .services.annotation_service import (
 from .services.crow_saloon_seeder import seed_crow_in_the_saloon
 from .services.job_runner import EventHub, JobHandler, JobManager
 from .services.plugin_discovery import PluginDiscoveryResult, PluginDiscoveryService
+from .services.plugin_validator import PluginSmokeTestResult, smoke_test_blender_plugin
 from .services.project_store import ProjectStore
 
 
@@ -95,6 +96,13 @@ class DirectorChatRequest(BaseModel):
     author_plugin_request: bool = False
 
 
+class AuthorPluginRequest(BaseModel):
+    description: str
+    plugin_name_hint: str | None = None
+    target_plugin_id: str | None = None
+    apply_to_shot_id: str | None = None
+
+
 class CreateProjectRequest(BaseModel):
     project_id: str
     title: str
@@ -143,6 +151,7 @@ def create_app(
         event_hub=event_hub,
         custom_handlers=custom_handlers,
         mock_agy=mock_agy,
+        kit_root=resolved_kit_root,
     )
 
     @asynccontextmanager
@@ -204,6 +213,65 @@ def create_app(
         if plugin is None:
             raise HTTPException(status_code=404, detail=f"Plugin '{plugin_id}' not found.")
         return plugin
+
+    @app.post("/api/plugins/refresh", response_model=PluginDiscoveryResult)
+    def refresh_plugins() -> PluginDiscoveryResult:
+        result = plugin_service.discover()
+        for pid in job_manager.active_project_ids():
+            event_hub.publish(
+                pid,
+                {
+                    "type": "plugins_refreshed",
+                    "project_id": pid,
+                    "plugins": [p.model_dump() for p in result.plugins],
+                    "errors": result.errors,
+                    "smoke_results": [],
+                },
+            )
+        return result
+
+    @app.post("/api/plugins/{plugin_id}/smoke-test", response_model=PluginSmokeTestResult)
+    def smoke_test_plugin(plugin_id: str) -> PluginSmokeTestResult:
+        plugin_dir = resolved_kit_root / "blender_addons" / plugin_id
+        if not plugin_dir.exists():
+            raise HTTPException(status_code=404, detail=f"Plugin '{plugin_id}' not found.")
+        return smoke_test_blender_plugin(plugin_id, resolved_kit_root, cfg.paths.blender_exe)
+
+    @app.post("/api/projects/{project_id}/plugins/author", response_model=JobRecord, status_code=202)
+    def author_plugin_endpoint(project_id: str, req: AuthorPluginRequest) -> JobRecord:
+        try:
+            pdir = project_store.project_dir(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not (pdir / "project.json").exists():
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+        if not req.description.strip():
+            raise HTTPException(status_code=400, detail="Plugin description cannot be empty.")
+
+        target_id = req.target_plugin_id or req.plugin_name_hint or "new"
+        schema_path = resolved_kit_root / "schemas" / "plugin-manifest.schema.json"
+        catalog_path = resolved_kit_root / "CATALOG.md"
+        shot_note = f"\nAfter smoke-testing, wire the plugin into shot '{req.apply_to_shot_id}'." if req.apply_to_shot_id else ""
+        prompt = (
+            "Follow the `cgi-author-plugin` skill.\n\n"
+            f"Target kit folder: {resolved_kit_root / 'blender_addons'}\n"
+            f"Manifest schema: {schema_path}\n"
+            f"Catalog: {catalog_path}\n"
+            f"Plugin ID hint: {req.target_plugin_id or req.plugin_name_hint or '(choose snake_case id)'}\n\n"
+            f"Specification:\n{req.description.strip()}{shot_note}"
+        )
+        runner = job_manager.get_runner(project_id)
+        return runner.enqueue(
+            kind="agent_author_plugin",
+            target_key=f"plugin:{target_id}",
+            payload={
+                "prompt": prompt,
+                "author_plugin_request": True,
+                "target_plugin_id": req.target_plugin_id,
+                "apply_to_shot_id": req.apply_to_shot_id,
+            },
+            priority=45,
+        )
 
     # --- Projects, Scenes & Shots ---
 

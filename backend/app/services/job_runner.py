@@ -23,6 +23,8 @@ from ..workers.blender_backend import (
     extract_shot_thumbnails,
     probe_video,
 )
+from .plugin_discovery import PluginDiscoveryService
+from .plugin_validator import smoke_test_blender_plugin
 from .project_store import ProjectStore
 
 
@@ -108,6 +110,49 @@ class ProjectJobRunner:
         )
         self._dispatcher.start()
 
+    def _snapshot_plugin_manifests(self) -> dict[str, float]:
+        addons_dir = self._kit_root / "blender_addons"
+        if not addons_dir.exists():
+            return {}
+        return {
+            m.parent.name: m.stat().st_mtime
+            for m in addons_dir.glob("*/manifest.json")
+        }
+
+    def _post_author_plugin_verify(
+        self,
+        before: dict[str, float],
+        target_plugin_id: str | None,
+        progress_cb: ProgressCallback,
+    ) -> list[dict[str, Any]]:
+        after = self._snapshot_plugin_manifests()
+        changed_ids = sorted(
+            pid for pid, mtime in after.items() if pid not in before or before[pid] != mtime
+        )
+        if target_plugin_id and target_plugin_id in after and target_plugin_id not in changed_ids:
+            changed_ids.append(target_plugin_id)
+
+        smoke_results: list[dict[str, Any]] = []
+        for pid in changed_ids:
+            progress_cb(0.85, f"Smoke-testing Blender plugin '{pid}'...")
+            res = smoke_test_blender_plugin(pid, self._kit_root, self.config.paths.blender_exe)
+            smoke_results.append(res.model_dump())
+            if not res.passed:
+                raise RuntimeError(f"Plugin smoke test failed for '{pid}': {res.error or res.output}")
+
+        discovery = PluginDiscoveryService(self._kit_root).discover()
+        self.event_hub.publish(
+            self.project_id,
+            {
+                "type": "plugins_refreshed",
+                "project_id": self.project_id,
+                "plugins": [p.model_dump() for p in discovery.plugins],
+                "errors": discovery.errors,
+                "smoke_results": smoke_results,
+            },
+        )
+        return smoke_results
+
     def _build_default_handlers(self) -> dict[str, JobHandler]:
         def _append_chat_message(
             pdir: Path,
@@ -168,6 +213,9 @@ class ProjectJobRunner:
 
             if job.kind == "agent_annotate" and isinstance(shot_id, str) and shot_id:
                 _update_shot_summary(pdir, shot_id, {"status": "agent_editing"})
+
+            is_author_job = job.kind == "agent_author_plugin" or bool(payload.get("author_plugin_request", False))
+            manifests_before = self._snapshot_plugin_manifests() if is_author_job else {}
 
             worker = AgyWorker(
                 self.config.paths.agy_cli_exe,
@@ -230,12 +278,28 @@ class ProjectJobRunner:
                             chained_job_id = chained.id
             elif job.kind in ("agent_chat", "agent_author_plugin"):
                 reply_text = res.output_text or "(Completed with no text output.)"
+                if is_author_job:
+                    smoke_results = self._post_author_plugin_verify(
+                        manifests_before,
+                        payload.get("target_plugin_id"),
+                        progress_cb,
+                    )
+                    if smoke_results:
+                        names = ", ".join(r["plugin_id"] for r in smoke_results)
+                        reply_text += f"\n\n[Plugin Smoke Test Passed: {names}]"
                 _append_chat_message(
                     pdir,
                     role="assistant",
                     text=reply_text,
                     job_id=job.id,
                     conversation_id=res.conversation_id,
+                )
+
+            if job.kind == "agent_annotate" and is_author_job:
+                self._post_author_plugin_verify(
+                    manifests_before,
+                    payload.get("target_plugin_id"),
+                    progress_cb,
                 )
 
             return {
@@ -634,14 +698,20 @@ class JobManager:
         event_hub: EventHub,
         custom_handlers: dict[str, JobHandler] | None = None,
         mock_agy: bool = False,
+        kit_root: Path | None = None,
     ) -> None:
         self.config = config
         self.project_store = project_store
         self.event_hub = event_hub
         self._custom_handlers = custom_handlers
         self._mock_agy = mock_agy
+        self._kit_root = Path(kit_root) if kit_root is not None else Path(config.paths.cgi_studio_kit_root)
         self._lock = threading.Lock()
         self._runners: dict[str, ProjectJobRunner] = {}
+
+    def active_project_ids(self) -> list[str]:
+        with self._lock:
+            return list(self._runners.keys())
 
     def get_runner(self, project_id: str) -> ProjectJobRunner:
         pdir = self.project_store.project_dir(project_id)
@@ -650,10 +720,13 @@ class JobManager:
         with self._lock:
             runner = self._runners.get(project_id)
             if runner is None:
+                effective_cfg = self.config.model_copy(
+                    update={"paths": self.config.paths.model_copy(update={"cgi_studio_kit_root": str(self._kit_root)})}
+                )
                 runner = ProjectJobRunner(
                     project_id=project_id,
                     project_dir=pdir,
-                    config=self.config,
+                    config=effective_cfg,
                     event_hub=self.event_hub,
                     handlers=self._custom_handlers,
                     mock_agy=self._mock_agy,

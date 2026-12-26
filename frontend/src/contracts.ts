@@ -279,6 +279,15 @@ export interface ChatMessage {
   created_at_utc: string;
 }
 
+export interface PluginSmokeTestResult {
+  plugin_id: string;
+  passed: boolean;
+  manual_ui_registered: boolean;
+  checked_operations: string[];
+  output: string;
+  error?: string | null;
+}
+
 export type WsJobEvent =
   | { type: "snapshot"; project_id: string; jobs: JobRecord[] }
   | { type: "job_enqueued"; project_id: string; job: JobRecord }
@@ -320,4 +329,11 @@ export type WsJobEvent =
       project_id: string;
       message: ChatMessage;
       conversation_id?: string | null;
+    }
+  | {
+      type: "plugins_refreshed";
+      project_id: string;
+      plugins: PluginManifest[];
+      errors: { path: string; error: string }[];
+      smoke_results: PluginSmokeTestResult[];
     };

@@ -168,6 +168,26 @@ def seed_crow_in_the_saloon(project_store: ProjectStore, repo_root: Path) -> Pro
             proxy_paths=prev.proxy_paths if prev else {},
             content_hash=prev.content_hash if prev else None,
         )
+        invocations = [
+            PluginInvocation(
+                plugin_id="cgi_studio_cinematography",
+                operation_id="apply_lighting_rig",
+                params=light.model_dump(),
+            ),
+            PluginInvocation(
+                plugin_id="cgi_studio_cinematography",
+                operation_id="apply_agx_grade",
+                params={"look": grade.look, "exposure": grade.exposure},
+            ),
+        ]
+        if sid in ("shot_01", "shot_02"):
+            invocations.append(
+                PluginInvocation(
+                    plugin_id="western_dust_motes",
+                    operation_id="spawn_dust_motes",
+                    params={"count": 80, "emission_strength": 2.8, "seed": 42 if sid == "shot_01" else 99},
+                )
+            )
         spec = ShotSpec(
             shot_id=sid,
             scene_id="scene_01",
@@ -178,18 +198,7 @@ def seed_crow_in_the_saloon(project_store: ProjectStore, repo_root: Path) -> Pro
             camera=cam,
             lighting=light,
             grading=grade,
-            plugin_invocations=[
-                PluginInvocation(
-                    plugin_id="cgi_studio_cinematography",
-                    operation_id="apply_lighting_rig",
-                    params=light.model_dump(),
-                ),
-                PluginInvocation(
-                    plugin_id="cgi_studio_cinematography",
-                    operation_id="apply_agx_grade",
-                    params={"look": grade.look, "exposure": grade.exposure},
-                ),
-            ],
+            plugin_invocations=invocations,
         )
         project = project_store.upsert_shot(PROJECT_ID, summary, shot_spec=spec)
 
