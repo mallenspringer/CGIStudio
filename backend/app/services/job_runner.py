@@ -1,0 +1,389 @@
+"""Thread-safe EventHub and async multi-worker JobManager with per-target FIFO and single GPU lock."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Callable
+
+from ..config import StudioConfig
+from ..contracts import AssetSpec, JobKind, JobRecord, ShotSpec
+from ..db import GPU_JOB_KINDS, JobQueueStore
+from ..workers.agy_worker import AgyWorker
+from ..workers.blender_backend import BlenderBackend
+from .project_store import ProjectStore
+
+
+ProgressCallback = Callable[[float, str], None]
+JobHandler = Callable[[JobRecord, Path, ProgressCallback, threading.Event], dict[str, Any]]
+
+
+class EventHub:
+    """Broadcasts job & shot updates from worker threads to asyncio WebSocket subscribers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = {}
+
+    def subscribe(self, project_id: str) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        with self._lock:
+            self._subscribers.setdefault(project_id, set()).add((loop, queue))
+        return loop, queue
+
+    def unsubscribe(
+        self,
+        project_id: str,
+        subscriber: tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]],
+    ) -> None:
+        with self._lock:
+            subs = self._subscribers.get(project_id)
+            if subs is not None:
+                subs.discard(subscriber)
+                if not subs:
+                    self._subscribers.pop(project_id, None)
+
+    def publish(self, project_id: str, event: dict[str, Any]) -> None:
+        with self._lock:
+            targets = list(self._subscribers.get(project_id, ()))
+        for loop, queue in targets:
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+            except RuntimeError:
+                # Loop already closed; ignore stale subscriber.
+                pass
+
+
+class ProjectJobRunner:
+    """Executes SQLite-queued jobs for a single project respecting FIFO-per-target and 1 GPU slot."""
+
+    def __init__(
+        self,
+        project_id: str,
+        project_dir: Path,
+        config: StudioConfig,
+        event_hub: EventHub,
+        handlers: dict[str, JobHandler] | None = None,
+        mock_agy: bool = False,
+        max_workers: int = 4,
+    ) -> None:
+        self.project_id = project_id
+        self.project_dir = Path(project_dir)
+        self.config = config
+        self.event_hub = event_hub
+        self.store = JobQueueStore(self.project_dir / "studio.db")
+        self._logs_dir = self.project_dir / "logs"
+        self._logs_dir.mkdir(parents=True, exist_ok=True)
+        self._kit_root = Path(config.paths.cgi_studio_kit_root)
+        self._mock_agy = mock_agy
+
+        self._handlers: dict[str, JobHandler] = self._build_default_handlers()
+        if handlers:
+            self._handlers.update(handlers)
+
+        self._cond = threading.Condition()
+        self._active_targets: set[str] = set()
+        self._gpu_busy: bool = False
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._stopping: bool = False
+
+        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=f"cgi-{project_id}")
+        self._dispatcher = threading.Thread(
+            target=self._dispatch_loop,
+            name=f"cgi-dispatch-{project_id}",
+            daemon=True,
+        )
+        self._dispatcher.start()
+
+    def _build_default_handlers(self) -> dict[str, JobHandler]:
+        def run_agy(
+            job: JobRecord,
+            pdir: Path,
+            progress_cb: ProgressCallback,
+            cancel_event: threading.Event,
+        ) -> dict[str, Any]:
+            payload = json.loads(job.payload_json or "{}")
+            prompt = str(payload.get("prompt", ""))
+            conv_id = payload.get("conversation_id")
+            worker = AgyWorker(
+                self.config.paths.agy_cli_exe,
+                self._kit_root,
+                mock_mode=self._mock_agy or bool(payload.get("mock", False)),
+            )
+            res = worker.run_prompt(
+                prompt=prompt,
+                project_root=pdir,
+                log_cb=lambda line: progress_cb(job.progress, line),
+                cancel_event=cancel_event,
+                conversation_id=conv_id if isinstance(conv_id, str) else None,
+                unattended=bool(payload.get("unattended", False)),
+            )
+            if cancel_event.is_set():
+                raise InterruptedError("Job canceled.")
+            if not res.succeeded:
+                raise RuntimeError(res.error or f"agy exited with {res.exit_code}")
+            return {
+                "output_text": res.output_text,
+                "conversation_id": res.conversation_id,
+                "event_count": len(res.events),
+            }
+
+        def run_render_shot(
+            job: JobRecord,
+            pdir: Path,
+            progress_cb: ProgressCallback,
+            cancel_event: threading.Event,
+        ) -> dict[str, Any]:
+            payload = json.loads(job.payload_json or "{}")
+            shot_id = str(payload["shot_id"])
+            tier_name = str(payload.get("tier", "blocking"))
+            tier = self.config.render_tiers[tier_name]
+            spec_path = pdir / "shots" / shot_id / "shot.json"
+            shot_spec = ShotSpec.model_validate_json(spec_path.read_text(encoding="utf-8"))
+            backend = BlenderBackend(
+                self.config.paths.blender_exe,
+                self.config.paths.ffmpeg_exe,
+                self.config.paths.ffprobe_exe,
+                project_root=pdir,
+            )
+            res = backend.render_shot(shot_spec, tier, self._kit_root, progress_cb, cancel_event)
+            if cancel_event.is_set():
+                raise InterruptedError("Render canceled.")
+            if not res.succeeded:
+                raise RuntimeError(res.error or "Render failed.")
+            return {
+                "shot_id": shot_id,
+                "tier": tier_name,
+                "proxy_mp4_path": str(res.proxy_mp4_path) if res.proxy_mp4_path else None,
+                "frame_count": res.frame_count,
+            }
+
+        def run_build_asset(
+            job: JobRecord,
+            pdir: Path,
+            progress_cb: ProgressCallback,
+            cancel_event: threading.Event,
+        ) -> dict[str, Any]:
+            _ = cancel_event
+            payload = json.loads(job.payload_json or "{}")
+            asset = AssetSpec.model_validate(payload["asset"])
+            backend = BlenderBackend(
+                self.config.paths.blender_exe,
+                self.config.paths.ffmpeg_exe,
+                self.config.paths.ffprobe_exe,
+                project_root=pdir,
+            )
+            res = backend.build_asset(asset, self._kit_root, lambda line: progress_cb(0.5, line))
+            if not res.succeeded:
+                raise RuntimeError(res.error or "Asset build failed.")
+            return {
+                "asset_id": asset.id,
+                "blend_path": str(res.blend_path) if res.blend_path else None,
+                "glb_path": str(res.glb_path) if res.glb_path else None,
+            }
+
+        return {
+            "agent_annotate": run_agy,
+            "agent_chat": run_agy,
+            "agent_author_plugin": run_agy,
+            "render_shot": run_render_shot,
+            "build_asset": run_build_asset,
+        }
+
+    def enqueue(
+        self,
+        kind: JobKind,
+        target_key: str,
+        payload: dict[str, Any] | None = None,
+        priority: int = 100,
+        job_id: str | None = None,
+    ) -> JobRecord:
+        placeholder = job_id or None
+        record = self.store.enqueue(
+            kind=kind,
+            target_key=target_key,
+            payload=payload,
+            priority=priority,
+            log_path=str(self._logs_dir / f"{placeholder}.log") if placeholder else None,
+            job_id=placeholder,
+        )
+        if record.log_path is None:
+            log_file = self._logs_dir / f"{record.id}.log"
+            with self.store._connect() as conn:  # noqa: SLF001
+                conn.execute("UPDATE jobs SET log_path = ? WHERE id = ?", (str(log_file), record.id))
+            record = record.model_copy(update={"log_path": str(log_file)})
+
+        self.event_hub.publish(
+            self.project_id,
+            {"type": "job_enqueued", "project_id": self.project_id, "job": record.model_dump()},
+        )
+        with self._cond:
+            self._cond.notify_all()
+        return record
+
+    def cancel(self, job_id: str) -> JobRecord | None:
+        with self._cond:
+            evt = self._cancel_events.get(job_id)
+            if evt is not None:
+                evt.set()
+            was_running = evt is not None
+
+        updated = self.store.cancel(job_id)
+        record = self.store.get(job_id)
+        if updated and record is not None and not was_running:
+            self.event_hub.publish(
+                self.project_id,
+                {"type": "job_finished", "project_id": self.project_id, "job": record.model_dump()},
+            )
+        with self._cond:
+            self._cond.notify_all()
+        return record
+
+    def read_log(self, job_id: str) -> str:
+        record = self.store.get(job_id)
+        if record is None or not record.log_path:
+            return ""
+        path = Path(record.log_path)
+        return path.read_text(encoding="utf-8", errors="replace") if path.exists() else ""
+
+    def _dispatch_loop(self) -> None:
+        while True:
+            with self._cond:
+                if self._stopping:
+                    return
+
+                claimed = self.store.acquire_next_runnable(
+                    active_target_keys=self._active_targets,
+                    gpu_busy=self._gpu_busy,
+                )
+                if claimed is None:
+                    self._cond.wait(timeout=0.5)
+                    continue
+
+                self._active_targets.add(claimed.target_key)
+                if claimed.kind in GPU_JOB_KINDS:
+                    self._gpu_busy = True
+                cancel_evt = threading.Event()
+                self._cancel_events[claimed.id] = cancel_evt
+
+            self.event_hub.publish(
+                self.project_id,
+                {"type": "job_started", "project_id": self.project_id, "job": claimed.model_dump()},
+            )
+            self._executor.submit(self._run_job, claimed, cancel_evt)
+
+    def _run_job(self, job: JobRecord, cancel_event: threading.Event) -> None:
+        log_path = Path(job.log_path) if job.log_path else (self._logs_dir / f"{job.id}.log")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_lock = threading.Lock()
+
+        def progress_cb(progress: float, line: str) -> None:
+            clamped = max(0.0, min(1.0, float(progress)))
+            if line:
+                with log_lock:
+                    with log_path.open("a", encoding="utf-8") as fh:
+                        fh.write(line + "\n")
+            self.store.update_progress(job.id, clamped)
+            self.event_hub.publish(
+                self.project_id,
+                {
+                    "type": "job_progress",
+                    "project_id": self.project_id,
+                    "job_id": job.id,
+                    "target_key": job.target_key,
+                    "progress": clamped,
+                    "line": line,
+                },
+            )
+
+        final_status = "succeeded"
+        result: dict[str, Any] | None = None
+        try:
+            handler = self._handlers.get(job.kind)
+            if handler is None:
+                raise NotImplementedError(f"No handler registered for job kind '{job.kind}'.")
+            if cancel_event.is_set():
+                raise InterruptedError("Canceled before execution.")
+            result = handler(job, self.project_dir, progress_cb, cancel_event)
+            if cancel_event.is_set():
+                final_status = "canceled"
+        except InterruptedError as exc:
+            final_status = "canceled"
+            result = {"error": str(exc)}
+        except Exception as exc:
+            final_status = "canceled" if cancel_event.is_set() else "failed"
+            result = {"error": str(exc)}
+            with log_lock:
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"[ERROR] {exc}\n")
+        finally:
+            finished = self.store.mark_finished(job.id, final_status, result=result)  # type: ignore[arg-type]
+            if finished is not None:
+                self.event_hub.publish(
+                    self.project_id,
+                    {"type": "job_finished", "project_id": self.project_id, "job": finished.model_dump()},
+                )
+            with self._cond:
+                self._active_targets.discard(job.target_key)
+                if job.kind in GPU_JOB_KINDS:
+                    self._gpu_busy = False
+                self._cancel_events.pop(job.id, None)
+                self._cond.notify_all()
+
+    def shutdown(self, wait: bool = True) -> None:
+        with self._cond:
+            self._stopping = True
+            for evt in self._cancel_events.values():
+                evt.set()
+            self._cond.notify_all()
+        self._dispatcher.join(timeout=5.0)
+        self._executor.shutdown(wait=wait)
+
+
+class JobManager:
+    """Lazily manages one ProjectJobRunner per project_id."""
+
+    def __init__(
+        self,
+        config: StudioConfig,
+        project_store: ProjectStore,
+        event_hub: EventHub,
+        custom_handlers: dict[str, JobHandler] | None = None,
+        mock_agy: bool = False,
+    ) -> None:
+        self.config = config
+        self.project_store = project_store
+        self.event_hub = event_hub
+        self._custom_handlers = custom_handlers
+        self._mock_agy = mock_agy
+        self._lock = threading.Lock()
+        self._runners: dict[str, ProjectJobRunner] = {}
+
+    def get_runner(self, project_id: str) -> ProjectJobRunner:
+        pdir = self.project_store.project_dir(project_id)
+        if not (pdir / "project.json").exists():
+            raise FileNotFoundError(f"Project '{project_id}' not found.")
+        with self._lock:
+            runner = self._runners.get(project_id)
+            if runner is None:
+                runner = ProjectJobRunner(
+                    project_id=project_id,
+                    project_dir=pdir,
+                    config=self.config,
+                    event_hub=self.event_hub,
+                    handlers=self._custom_handlers,
+                    mock_agy=self._mock_agy,
+                )
+                self._runners[project_id] = runner
+            return runner
+
+    def shutdown_all(self) -> None:
+        with self._lock:
+            runners = list(self._runners.values())
+            self._runners.clear()
+        for runner in runners:
+            runner.shutdown(wait=True)

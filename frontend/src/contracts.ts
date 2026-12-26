@@ -257,3 +257,22 @@ export interface RenderTierConfig {
   enable_compositor: boolean;
   proxy_gop: number;
 }
+
+export interface PluginDiscoveryResponse {
+  plugins: PluginManifest[];
+  errors: { path: string; error: string }[];
+}
+
+export type WsJobEvent =
+  | { type: "snapshot"; project_id: string; jobs: JobRecord[] }
+  | { type: "job_enqueued"; project_id: string; job: JobRecord }
+  | { type: "job_started"; project_id: string; job: JobRecord }
+  | {
+      type: "job_progress";
+      project_id: string;
+      job_id: string;
+      target_key: string;
+      progress: number;
+      line: string;
+    }
+  | { type: "job_finished"; project_id: string; job: JobRecord };
