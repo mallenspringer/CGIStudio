@@ -70,11 +70,11 @@ def load_studio_config(repo_root: Path | None = None) -> StudioConfig:
     if not defaults_path.exists():
         raise FileNotFoundError(f"Missing studio defaults config: {defaults_path}")
 
-    raw: dict[str, Any] = json.loads(defaults_path.read_text(encoding="utf-8"))
+    raw: dict[str, Any] = json.loads(defaults_path.read_text(encoding="utf-8-sig"))
 
     local_path = root / "config" / "studio.local.json"
     if local_path.exists():
-        local_raw = json.loads(local_path.read_text(encoding="utf-8"))
+        local_raw = json.loads(local_path.read_text(encoding="utf-8-sig"))
         if isinstance(local_raw, dict):
             raw = _deep_merge(raw, local_raw)
 

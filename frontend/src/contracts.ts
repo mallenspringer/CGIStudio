@@ -68,6 +68,7 @@ export interface ShotSummary {
   proxy_paths: Record<string, string>;
   thumbnails?: Record<string, string[]>;
   content_hash?: string | null;
+  render_input_hashes?: Record<string, string>;
 }
 
 export interface AudioTrackRef {
@@ -115,6 +116,16 @@ export interface GradingSpec {
   view_transform: string;
   look: string;
   exposure: number;
+  compositor_preset?: string;
+}
+
+export interface GradingPreset {
+  id: string;
+  label: string;
+  description: string;
+  look: string;
+  exposure: number;
+  compositor_preset: string;
 }
 
 export interface PluginInvocation {
@@ -321,6 +332,7 @@ export type WsJobEvent =
       target_key: string;
       progress: number;
       line: string;
+      eta_sec?: number | null;
     }
   | { type: "job_finished"; project_id: string; job: JobRecord }
   | {

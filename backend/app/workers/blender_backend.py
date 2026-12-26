@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,6 +16,19 @@ from .render_backend import AssetBuildResult, ShotRenderResult
 
 
 _FRAME_RE = re.compile(r"Fra:(\d+)")
+
+
+def estimate_eta_sec(
+    elapsed_sec: float,
+    done_frames: int,
+    total_frames: int,
+) -> float | None:
+    """Estimate remaining render seconds from rolling frame throughput."""
+    if done_frames <= 0 or total_frames <= done_frames or elapsed_sec <= 0.0:
+        return None
+    rate = elapsed_sec / float(done_frames)
+    remaining = total_frames - done_frames
+    return round(max(0.0, rate * remaining), 1)
 
 
 def _terminate_tree(proc: subprocess.Popen[str]) -> None:
@@ -316,6 +330,8 @@ class BlenderBackend:
 
         last_progress = 0.0
         tail_lines: list[str] = []
+        render_started = time.monotonic()
+        frames_seen = 0
         for raw_line in proc.stdout:
             if cancel_event.is_set():
                 _terminate_tree(proc)
@@ -334,7 +350,11 @@ class BlenderBackend:
             match = _FRAME_RE.search(line)
             if match and total_frames > 0:
                 frame_num = int(match.group(1))
+                frames_seen = max(frames_seen, frame_num)
                 last_progress = max(0.0, min(1.0, frame_num / float(total_frames)))
+                eta = estimate_eta_sec(time.monotonic() - render_started, frames_seen, total_frames)
+                if eta is not None:
+                    line = f"{line} [ETA {int(round(eta))}s]"
             progress_cb(last_progress, line)
 
         exit_code = proc.wait()
@@ -390,13 +410,18 @@ class BlenderBackend:
         cancel_event: threading.Event,
         tier_name: str = "blocking",
         max_frames: int | None = None,
+        resume: bool = False,
     ) -> ShotRenderResult:
         shot_dir = self.project_root / "shots" / shot.shot_id
         script_path = shot_dir / f"render_{shot.shot_id}.py"
         spec_path = shot_dir / "shot.json"
         frames_dir = shot_dir / "frames" / tier_name
         out_mp4 = shot_dir / f"proxy_{tier_name}.mp4"
-        extra_args = ["--max-frames", str(max_frames)] if max_frames is not None and max_frames > 0 else None
+        extra_args: list[str] = []
+        if max_frames is not None and max_frames > 0:
+            extra_args.extend(["--max-frames", str(max_frames)])
+        if resume:
+            extra_args.append("--resume")
         total = min(shot.duration_frames, max_frames) if (max_frames is not None and max_frames > 0) else shot.duration_frames
         return self.render_script_to_proxy(
             script_path=script_path,
@@ -408,5 +433,5 @@ class BlenderBackend:
             progress_cb=progress_cb,
             cancel_event=cancel_event,
             shot_spec_path=spec_path if spec_path.exists() else None,
-            extra_args=extra_args,
+            extra_args=extra_args or None,
         )

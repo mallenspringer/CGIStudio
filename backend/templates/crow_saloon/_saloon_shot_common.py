@@ -22,6 +22,7 @@ def parse_shot_args() -> argparse.Namespace:
     parser.add_argument("--frames-dir", required=True)
     parser.add_argument("--kit", required=True)
     parser.add_argument("--max-frames", type=int, default=None)
+    parser.add_argument("--resume", action="store_true")
     return parser.parse_args(script_args)
 
 
@@ -192,6 +193,14 @@ def apply_shot_plugins_and_render(
     grade_cfg = shot_spec.get("grading", {"look": "AgX - Medium High Contrast", "exposure": 0.0})
     cine_ops.apply_agx_grade(scene, grade_cfg)
 
+    # Apply Blender 5.2 compositor preset when enabled by render tier (lookdev / final)
+    if bool(tier.get("enable_compositor", False)) and hasattr(cine_ops, "apply_compositor_preset"):
+        comp_preset = str(grade_cfg.get("compositor_preset", "western_master"))
+        comp_res = cine_ops.apply_compositor_preset(scene, {"preset": comp_preset})
+        print(f"COMPOSITOR_APPLIED preset={comp_preset} result={comp_res}")
+    elif hasattr(cine_ops, "apply_compositor_preset"):
+        cine_ops.apply_compositor_preset(scene, {"preset": "none"})
+
     # Set timeline range before running dynamic plugins so animated plugins (e.g. dust motes)
     # keyframe across the exact shot frame range.
     fps = int(tier.get("fps", shot_spec.get("fps", 24)))
@@ -260,6 +269,23 @@ def apply_shot_plugins_and_render(
     frames_dir.mkdir(parents=True, exist_ok=True)
     scene.render.filepath = str(frames_dir / "frame_")
     scene.render.use_file_extension = True
+
+    resume = "--resume" in sys.argv
+    if resume:
+        # Resumable frame sequence: skip frames whose PNG already exists and is non-empty
+        scene.render.use_overwrite = False
+        scene.render.use_placeholder = False
+        missing = [
+            f for f in range(1, total_frames + 1)
+            if not (frames_dir / f"frame_{f:04d}.png").exists()
+            or (frames_dir / f"frame_{f:04d}.png").stat().st_size == 0
+        ]
+        print(f"RESUME_CHECK total={total_frames} missing={len(missing)}")
+        if not missing:
+            print(f"SHOT_RENDER_DONE shot={shot_spec.get('shot_id', 'unknown')} frames={total_frames} resumed=true out={frames_dir}")
+            return
+    else:
+        scene.render.use_overwrite = True
 
     bpy.ops.render.render(animation=True)
     print(f"SHOT_RENDER_DONE shot={shot_spec.get('shot_id', 'unknown')} frames={total_frames} out={frames_dir}")

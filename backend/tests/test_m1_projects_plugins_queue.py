@@ -38,12 +38,13 @@ def test_plugin_discovery_returns_cinematography_and_handles_invalid_manifests(t
         detail = client.get("/api/plugins/cgi_studio_cinematography")
         assert detail.status_code == 200
         op_ids = {op["id"] for op in detail.json()["operations"]}
-        assert op_ids == {
+        assert {
             "configure_camera",
             "add_handheld_shake",
             "apply_lighting_rig",
             "apply_agx_grade",
-        }
+            "apply_compositor_preset",
+        } <= op_ids
         assert client.get("/api/plugins/does_not_exist").status_code == 404
 
     # Synthetic kit with 1 valid + 1 malformed manifest

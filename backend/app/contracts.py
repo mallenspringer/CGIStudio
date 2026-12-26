@@ -72,6 +72,7 @@ class ShotSummary(BaseModel):
     proxy_paths: dict[str, str] = Field(default_factory=dict)
     thumbnails: dict[str, list[str]] = Field(default_factory=dict)
     content_hash: str | None = None
+    render_input_hashes: dict[str, str] = Field(default_factory=dict)
 
 
 class AudioTrackRef(BaseModel):
@@ -119,6 +120,7 @@ class GradingSpec(BaseModel):
     view_transform: str = "AgX"
     look: str = "AgX - Medium High Contrast"
     exposure: float = 0.0
+    compositor_preset: str = "western_master"
 
 
 class PluginInvocation(BaseModel):

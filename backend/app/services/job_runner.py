@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +29,45 @@ from .plugin_discovery import PluginDiscoveryService
 from .plugin_validator import smoke_test_blender_plugin
 from .project_store import ProjectStore
 from .voice_service import transcribe_audio_file
+
+
+_ETA_RE = re.compile(r"\[ETA\s+(\d+(?:\.\d+)?)s\]")
+
+
+def compute_shot_input_hash(
+    pdir: Path,
+    proj: ProjectSpec,
+    shot_spec: ShotSpec,
+    tier_name: str,
+    tier_dump: dict[str, Any],
+    max_frames: int | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 hash over shot spec, script, referenced assets, and tier config."""
+    h = hashlib.sha256()
+    h.update(f"tier={tier_name}|max_frames={max_frames}".encode("utf-8"))
+    h.update(json.dumps(tier_dump, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    h.update(shot_spec.model_dump_json().encode("utf-8"))
+
+    shot_script = pdir / "shots" / shot_spec.shot_id / f"render_{shot_spec.shot_id}.py"
+    if shot_script.exists():
+        h.update(shot_script.read_bytes())
+
+    common_script = pdir / "shots" / "_saloon_shot_common.py"
+    if common_script.exists():
+        h.update(common_script.read_bytes())
+
+    asset_map = {a.id: a for a in proj.assets}
+    for ref_id in sorted(set(shot_spec.asset_refs)):
+        asset = asset_map.get(ref_id)
+        if asset is None:
+            continue
+        h.update(f"asset:{ref_id}:{asset.content_hash or ''}".encode("utf-8"))
+        if asset.blend_path:
+            bp = pdir / asset.blend_path
+            if bp.exists():
+                st = bp.stat()
+                h.update(f"{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+    return f"sha256:{h.hexdigest()}"
 
 
 ProgressCallback = Callable[[float, str], None]
@@ -345,9 +385,56 @@ class ProjectJobRunner:
             shot_id = str(payload["shot_id"])
             tier_name = str(payload.get("tier", "blocking"))
             max_frames = int(payload["max_frames"]) if payload.get("max_frames") is not None else None
+            force_rerender = bool(payload.get("force_rerender", False))
+            resume = bool(payload.get("resume", True))
             tier = self.config.render_tiers[tier_name]
             spec_path = pdir / "shots" / shot_id / "shot.json"
             shot_spec = ShotSpec.model_validate_json(spec_path.read_text(encoding="utf-8"))
+
+            project_json = pdir / "project.json"
+            proj_before = (
+                ProjectSpec.model_validate_json(project_json.read_text(encoding="utf-8"))
+                if project_json.exists()
+                else None
+            )
+            cur_shot_before = (
+                next((s for s in proj_before.shots if s.id == shot_id), None)
+                if proj_before is not None
+                else None
+            )
+            input_hash = (
+                compute_shot_input_hash(
+                    pdir,
+                    proj_before,
+                    shot_spec,
+                    tier_name,
+                    tier.model_dump(),
+                    max_frames=max_frames,
+                )
+                if proj_before is not None
+                else None
+            )
+
+            proxy_rel = f"shots/{shot_id}/proxy_{tier_name}.mp4"
+            proxy_path = pdir / proxy_rel
+            if (
+                not force_rerender
+                and cur_shot_before is not None
+                and input_hash is not None
+                and cur_shot_before.render_input_hashes.get(tier_name) == input_hash
+                and proxy_path.exists()
+                and proxy_path.stat().st_size > 0
+            ):
+                progress_cb(1.0, f"Skipped unchanged shot {shot_id} ({tier_name}) — content hash matches.")
+                return {
+                    "shot_id": shot_id,
+                    "tier": tier_name,
+                    "proxy_mp4_path": proxy_rel,
+                    "thumbnails": cur_shot_before.thumbnails.get(tier_name, []),
+                    "skipped": True,
+                    "render_input_hash": input_hash,
+                    "content_hash": cur_shot_before.content_hash,
+                }
 
             _update_shot_summary(pdir, shot_id, {"status": "rendering"})
 
@@ -365,6 +452,7 @@ class ProjectJobRunner:
                 cancel_event,
                 tier_name=tier_name,
                 max_frames=max_frames,
+                resume=resume and not force_rerender,
             )
             if cancel_event.is_set():
                 _update_shot_summary(pdir, shot_id, {"status": "dirty"})
@@ -383,12 +471,10 @@ class ProjectJobRunner:
                 )
                 thumb_rel_paths = [f"shots/{shot_id}/thumbs/{t.name}" for t in thumbs]
 
-            proxy_rel = f"shots/{shot_id}/proxy_{tier_name}.mp4"
             content_hash: str | None = None
             if res.proxy_mp4_path is not None and res.proxy_mp4_path.exists():
                 content_hash = f"sha256:{hashlib.sha256(res.proxy_mp4_path.read_bytes()).hexdigest()}"
 
-            project_json = pdir / "project.json"
             if project_json.exists():
                 proj = ProjectSpec.model_validate_json(project_json.read_text(encoding="utf-8"))
                 cur_shot = next((s for s in proj.shots if s.id == shot_id), None)
@@ -397,6 +483,9 @@ class ProjectJobRunner:
                     merged_proxies[tier_name] = proxy_rel
                     merged_thumbs = dict(cur_shot.thumbnails)
                     merged_thumbs[tier_name] = thumb_rel_paths
+                    merged_inputs = dict(cur_shot.render_input_hashes)
+                    if input_hash is not None:
+                        merged_inputs[tier_name] = input_hash
                     _update_shot_summary(
                         pdir,
                         shot_id,
@@ -407,6 +496,7 @@ class ProjectJobRunner:
                             "proxy_paths": merged_proxies,
                             "thumbnails": merged_thumbs,
                             "content_hash": content_hash,
+                            "render_input_hashes": merged_inputs,
                         },
                     )
 
@@ -416,6 +506,8 @@ class ProjectJobRunner:
                 "proxy_mp4_path": proxy_rel,
                 "thumbnails": thumb_rel_paths,
                 "frame_count": res.frame_count,
+                "skipped": False,
+                "render_input_hash": input_hash,
                 "content_hash": content_hash,
             }
 
@@ -727,6 +819,8 @@ class ProjectJobRunner:
                 with log_lock:
                     with log_path.open("a", encoding="utf-8") as fh:
                         fh.write(line + "\n")
+            eta_match = _ETA_RE.search(line)
+            eta_sec = float(eta_match.group(1)) if eta_match else None
             self.store.update_progress(job.id, clamped)
             self.event_hub.publish(
                 self.project_id,
@@ -737,6 +831,7 @@ class ProjectJobRunner:
                     "target_key": job.target_key,
                     "progress": clamped,
                     "line": line,
+                    "eta_sec": eta_sec,
                 },
             )
 

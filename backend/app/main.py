@@ -71,6 +71,56 @@ _MIME_MAP = {
 class RenderShotRequest(BaseModel):
     tier: str = "blocking"
     max_frames: int | None = None
+    force_rerender: bool = False
+    resume: bool = True
+
+
+class ApplyGradingPresetRequest(BaseModel):
+    preset_id: str
+
+
+GRADING_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "western_master",
+        "label": "Western Master",
+        "description": "AgX Medium High Contrast + warm/cool split + subtle lantern Fog Glow bloom.",
+        "look": "AgX - Medium High Contrast",
+        "exposure": 0.05,
+        "compositor_preset": "western_master",
+    },
+    {
+        "id": "western_warm_cool",
+        "label": "Western Warm/Cool",
+        "description": "Cool doorway shadows balanced against warm amber saloon lantern highlights.",
+        "look": "AgX - Medium High Contrast",
+        "exposure": 0.0,
+        "compositor_preset": "western_warm_cool",
+    },
+    {
+        "id": "lantern_bloom",
+        "label": "Lantern Bloom",
+        "description": "Punchy AgX contrast with soft amber Fog Glow halation around practical lanterns.",
+        "look": "AgX - Punchy",
+        "exposure": 0.1,
+        "compositor_preset": "lantern_bloom",
+    },
+    {
+        "id": "noir_contrast",
+        "label": "Noir High Contrast",
+        "description": "Deep cool-slate shadows and crisp highlights for moody silhouette shots.",
+        "look": "AgX - High Contrast",
+        "exposure": -0.15,
+        "compositor_preset": "noir_contrast",
+    },
+    {
+        "id": "clean_neutral",
+        "label": "Clean Neutral (No Comp)",
+        "description": "AgX Base Contrast with compositor disabled for raw blocking checks.",
+        "look": "AgX - Base Contrast",
+        "exposure": 0.0,
+        "compositor_preset": "none",
+    },
+]
 
 
 class ExportProjectRequest(BaseModel):
@@ -243,6 +293,10 @@ def create_app(
     def get_tiers() -> dict[str, RenderTierConfig]:
         return cfg.render_tiers
 
+    @app.get("/api/grading/presets")
+    def get_grading_presets() -> list[dict[str, Any]]:
+        return GRADING_PRESETS
+
     # --- Plugin Discovery ---
 
     @app.get("/api/plugins", response_model=PluginDiscoveryResult)
@@ -394,9 +448,60 @@ def create_app(
         return runner.enqueue(
             kind="render_shot",
             target_key=f"shot:{shot_id}",
-            payload={"shot_id": shot_id, "tier": body.tier, "max_frames": body.max_frames},
+            payload={
+                "shot_id": shot_id,
+                "tier": body.tier,
+                "max_frames": body.max_frames,
+                "force_rerender": body.force_rerender,
+                "resume": body.resume,
+            },
             priority=50,
         )
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/grading", response_model=ShotSpec)
+    def apply_shot_grading_preset(
+        project_id: str,
+        shot_id: str,
+        req: ApplyGradingPresetRequest,
+    ) -> ShotSpec:
+        preset = next((p for p in GRADING_PRESETS if p["id"] == req.preset_id), None)
+        if preset is None:
+            raise HTTPException(status_code=400, detail=f"Unknown grading preset '{req.preset_id}'.")
+        try:
+            project = project_store.get_project(project_id)
+            shot_spec = project_store.get_shot_spec(project_id, shot_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        updated_spec = shot_spec.model_copy(
+            update={
+                "grading": shot_spec.grading.model_copy(
+                    update={
+                        "view_transform": "AgX",
+                        "look": preset["look"],
+                        "exposure": preset["exposure"],
+                        "compositor_preset": preset["compositor_preset"],
+                    }
+                )
+            }
+        )
+        project_store.save_shot_spec(project_id, updated_spec)
+        updated_shot = None
+        for idx, s in enumerate(project.shots):
+            if s.id == shot_id:
+                updated_shot = s.model_copy(update={"dirty": True, "status": "dirty"})
+                project.shots[idx] = updated_shot
+                break
+        if updated_shot is not None:
+            pdir = project_store.project_dir(project_id)
+            _save_project_atomic(pdir, project)
+            event_hub.publish(
+                project_id,
+                {"type": "shot_updated", "project_id": project_id, "shot": updated_shot.model_dump()},
+            )
+        return updated_spec
 
     @app.post("/api/projects/{project_id}/render-all", response_model=list[JobRecord], status_code=202)
     def render_all_shots_endpoint(
@@ -419,7 +524,13 @@ def create_app(
                 runner.enqueue(
                     kind="render_shot",
                     target_key=f"shot:{shot.id}",
-                    payload={"shot_id": shot.id, "tier": body.tier, "max_frames": body.max_frames},
+                    payload={
+                        "shot_id": shot.id,
+                        "tier": body.tier,
+                        "max_frames": body.max_frames,
+                        "force_rerender": body.force_rerender,
+                        "resume": body.resume,
+                    },
                     priority=50 + idx,
                 )
             )

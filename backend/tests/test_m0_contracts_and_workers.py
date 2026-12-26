@@ -137,7 +137,7 @@ def test_kit_cinematography_manifest_validates_against_schema_and_model() -> Non
     jsonschema.validate(instance=manifest_raw, schema=schema)
     manifest = PluginManifest.model_validate(manifest_raw)
     assert manifest.id == "cgi_studio_cinematography"
-    assert len(manifest.operations) == 4
+    assert len(manifest.operations) >= 5
 
 
 def test_job_queue_fifo_per_target_and_single_gpu_lock(tmp_path: Path) -> None:

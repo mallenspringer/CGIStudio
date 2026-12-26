@@ -21,6 +21,7 @@ import type {
   AudioTrackRef,
   ChatMessage,
   ExportItem,
+  GradingPreset,
   JobRecord,
   PluginDiscoveryResponse,
   PluginSmokeTestResult,
@@ -57,6 +58,8 @@ export default function App() {
   const [shotCacheBust, setShotCacheBust] = useState<Record<string, string>>({});
   const [audioAnalyses, setAudioAnalyses] = useState<Record<string, AudioAnalysis>>({});
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatusResponse | null>(null);
+  const [gradingPresets, setGradingPresets] = useState<GradingPreset[]>([]);
+  const [jobEtas, setJobEtas] = useState<Record<string, number>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -65,11 +68,12 @@ export default function App() {
   const loadStatus = async () => {
     setError(null);
     try {
-      const [tRes, pRes, prRes, vRes] = await Promise.all([
+      const [tRes, pRes, prRes, vRes, gRes] = await Promise.all([
         fetch("/api/config/tiers"),
         fetch("/api/plugins"),
         fetch("/api/projects"),
         fetch("/api/voice/status"),
+        fetch("/api/grading/presets"),
       ]);
       if (!tRes.ok || !pRes.ok || !prRes.ok) {
         throw new Error(`Daemon returned HTTP ${tRes.status}/${pRes.status}/${prRes.status}`);
@@ -80,6 +84,7 @@ export default function App() {
       setProjects(projectList);
       setActiveProjectId((prev) => prev ?? projectList[0]?.project_id ?? null);
       if (vRes.ok) setVoiceStatus((await vRes.json()) as VoiceStatusResponse);
+      if (gRes.ok) setGradingPresets((await gRes.json()) as GradingPreset[]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Backend daemon unreachable.");
     }
@@ -140,6 +145,9 @@ export default function App() {
         setJobs((prev) =>
           prev.map((j) => (j.id === msg.job_id ? { ...j, progress: msg.progress } : j)),
         );
+        if (typeof msg.eta_sec === "number") {
+          setJobEtas((prev) => ({ ...prev, [msg.job_id]: msg.eta_sec! }));
+        }
       } else if (msg.type === "asset_updated") {
         setAssetCacheBust((prev) => ({
           ...prev,
@@ -251,32 +259,46 @@ export default function App() {
     setNotice(`Queued Blender 5.2 build for '${assetId}'.`);
   };
 
-  const handleRenderShot = async (shotId: string, tier: string) => {
+  const handleRenderShot = async (shotId: string, tier: string, forceRerender = false) => {
     if (!activeProjectId) return;
     const res = await fetch(`/api/projects/${activeProjectId}/shots/${shotId}/render`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tier }),
+      body: JSON.stringify({ tier, force_rerender: forceRerender }),
     });
     if (!res.ok) {
       setError(`Render shot failed: ${await res.text()}`);
       return;
     }
-    setNotice(`Queued ${tier} render for ${shotId}.`);
+    setNotice(`Queued ${tier} render for ${shotId}${forceRerender ? " (force)" : ""}.`);
   };
 
-  const handleRenderAll = async (tier: string) => {
+  const handleRenderAll = async (tier: string, forceRerender = false) => {
     if (!activeProjectId) return;
     const res = await fetch(`/api/projects/${activeProjectId}/render-all`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tier }),
+      body: JSON.stringify({ tier, force_rerender: forceRerender }),
     });
     if (!res.ok) {
       setError(`Render all failed: ${await res.text()}`);
       return;
     }
-    setNotice(`Queued full ${tier} batch render.`);
+    setNotice(`Queued full ${tier} batch render${forceRerender ? " (force)" : ""}.`);
+  };
+
+  const handleApplyGradingPreset = async (shotId: string, presetId: string) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/shots/${shotId}/grading`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ preset_id: presetId }),
+    });
+    if (!res.ok) {
+      setError(`Grading preset failed: ${await res.text()}`);
+      return;
+    }
+    setNotice(`Applied grading preset '${presetId}' to ${shotId}. Re-render to preview.`);
   };
 
   const handleExportMp4 = async (tier: string) => {
@@ -547,8 +569,10 @@ export default function App() {
                 shotCacheBust={shotCacheBust}
                 audioAnalyses={audioAnalyses}
                 voiceStatus={voiceStatus}
+                gradingPresets={gradingPresets}
                 onRenderShot={handleRenderShot}
                 onRenderAll={handleRenderAll}
+                onApplyGradingPreset={handleApplyGradingPreset}
                 onExportMp4={handleExportMp4}
                 onUploadAudio={handleUploadAudio}
                 onGenerateDemoBeat={handleGenerateDemoBeat}
@@ -688,7 +712,13 @@ export default function App() {
                         <div key={j.id} className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px]">
                           <div className="flex items-center justify-between gap-1">
                             <span className="truncate font-mono text-zinc-200">{j.kind}</span>
-                            <span className="text-[10px] text-amber-300">{j.status}</span>
+                            <span className="text-[10px] text-amber-300">
+                              {j.status === "running" && jobEtas[j.id] !== undefined
+                                ? `~${Math.round(jobEtas[j.id])}s left`
+                                : j.result_json && j.result_json.includes('"skipped": true')
+                                  ? "cached"
+                                  : j.status}
+                            </span>
                           </div>
                           <div className="truncate font-mono text-[10px] text-zinc-500">{j.target_key}</div>
                           <div className="mt-1 h-1 w-full overflow-hidden rounded bg-zinc-800">

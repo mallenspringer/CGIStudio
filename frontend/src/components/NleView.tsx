@@ -26,6 +26,7 @@ import type {
   AnnotationPacket,
   AudioAnalysis,
   DrawnStroke,
+  GradingPreset,
   JobRecord,
   PluginManifest,
   ProjectSpec,
@@ -45,8 +46,10 @@ interface NleViewProps {
   shotCacheBust: Record<string, string>;
   audioAnalyses: Record<string, AudioAnalysis>;
   voiceStatus: VoiceStatusResponse | null;
-  onRenderShot: (shotId: string, tier: string) => Promise<void>;
-  onRenderAll: (tier: string) => Promise<void>;
+  gradingPresets: GradingPreset[];
+  onRenderShot: (shotId: string, tier: string, forceRerender?: boolean) => Promise<void>;
+  onRenderAll: (tier: string, forceRerender?: boolean) => Promise<void>;
+  onApplyGradingPreset: (shotId: string, presetId: string) => Promise<void>;
   onExportMp4: (tier: string) => Promise<void>;
   onUploadAudio: (file: File) => Promise<void>;
   onGenerateDemoBeat: () => Promise<void>;
@@ -141,8 +144,10 @@ export default function NleView({
   shotCacheBust,
   audioAnalyses,
   voiceStatus,
+  gradingPresets,
   onRenderShot,
   onRenderAll,
+  onApplyGradingPreset,
   onExportMp4,
   onUploadAudio,
   onGenerateDemoBeat,
@@ -185,6 +190,7 @@ export default function NleView({
   const [transcribing, setTranscribing] = useState(false);
   const [voiceTranscript, setVoiceTranscript] = useState<string | null>(null);
   const [voiceRelPath, setVoiceRelPath] = useState<string | null>(null);
+  const [forceRerender, setForceRerender] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -959,10 +965,34 @@ export default function NleView({
               {annotating ? "Cancel Annotate" : "Annotate Frame"}
             </button>
           )}
+          {selectedShot && gradingPresets.length > 0 && (
+            <select
+              aria-label="AgX Grading Preset"
+              defaultValue=""
+              onChange={(e) => {
+                const pid = e.target.value;
+                if (pid) {
+                  void onApplyGradingPreset(selectedShot.id, pid);
+                  e.target.value = "";
+                }
+              }}
+              className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+              title="Apply AgX + Blender 5.2 compositor grading preset to active shot"
+            >
+              <option value="" disabled>
+                Grade…
+              </option>
+              {gradingPresets.map((gp) => (
+                <option key={gp.id} value={gp.id}>
+                  {gp.label}
+                </option>
+              ))}
+            </select>
+          )}
           {selectedShot && (
             <button
               type="button"
-              onClick={() => void onRenderShot(selectedShot.id, activeTier)}
+              onClick={() => void onRenderShot(selectedShot.id, activeTier, forceRerender)}
               className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 hover:bg-zinc-700"
             >
               <RefreshCw className="h-3 w-3 text-amber-400" />
@@ -971,11 +1001,22 @@ export default function NleView({
           )}
           <button
             type="button"
-            onClick={() => void onRenderAll(activeTier)}
+            onClick={() => void onRenderAll(activeTier, forceRerender)}
             className="rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 hover:bg-zinc-700"
           >
             Render All ({activeTier})
           </button>
+          <label
+            className="flex cursor-pointer items-center gap-1 text-[11px] text-zinc-400"
+            title="Bypass content-hash cache and re-render all frames from scratch"
+          >
+            <input
+              type="checkbox"
+              checked={forceRerender}
+              onChange={(e) => setForceRerender(e.target.checked)}
+            />
+            Force
+          </label>
           <button
             type="button"
             onClick={() => void onExportMp4(activeTier)}
