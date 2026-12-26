@@ -1,0 +1,65 @@
+{
+  "schema_version": 1,
+  "paths": {
+    "blender_exe": "J:\\Blender\\blender.exe",
+    "ffmpeg_exe": "ffmpeg",
+    "ffprobe_exe": "ffprobe",
+    "godot_console_exe": "C:\\Tools\\Godot\\Godot_console.exe",
+    "agy_cli_exe": "agy",
+    "cgi_studio_kit_root": "C:\\Users\\Michael\\Documents\\00 - apps\\cgi-studio-kit",
+    "projects_root": "~/CGIProjects"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "backend_port": 8420,
+    "frontend_port": 5173
+  },
+  "render_tiers": {
+    "blocking": {
+      "width": 960,
+      "height": 540,
+      "fps": 24,
+      "engine": "BLENDER_EEVEE",
+      "samples": 16,
+      "enable_volumetrics": false,
+      "enable_compositor": false,
+      "proxy_gop": 6
+    },
+    "lookdev": {
+      "width": 1280,
+      "height": 720,
+      "fps": 24,
+      "engine": "BLENDER_EEVEE",
+      "samples": 48,
+      "enable_volumetrics": true,
+      "enable_compositor": true,
+      "proxy_gop": 6
+    },
+    "final_1080p": {
+      "width": 1920,
+      "height": 1080,
+      "fps": 24,
+      "engine": "CYCLES",
+      "cycles_device": "CUDA",
+      "samples": 128,
+      "adaptive_threshold": 0.015,
+      "use_denoising": true,
+      "enable_volumetrics": true,
+      "enable_compositor": true,
+      "proxy_gop": 12
+    },
+    "final_4k": {
+      "width": 3840,
+      "height": 2160,
+      "fps": 24,
+      "engine": "CYCLES",
+      "cycles_device": "CUDA",
+      "samples": 192,
+      "adaptive_threshold": 0.01,
+      "use_denoising": true,
+      "enable_volumetrics": true,
+      "enable_compositor": true,
+      "proxy_gop": 12
+    }
+  }
+}

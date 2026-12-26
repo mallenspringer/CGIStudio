@@ -1,0 +1,32 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.tmp
+
+# Node / Frontend
+node_modules/
+dist/
+build/
+.vite/
+playwright-report/
+test-results/
+
+# Python / Backend
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.db
+*.sqlite
+*.sqlite3
+
+# Local user config & film outputs (never commit generated media)
+config/studio.local.json
+local_projects/
+renders/
+exports/
+tmp/
