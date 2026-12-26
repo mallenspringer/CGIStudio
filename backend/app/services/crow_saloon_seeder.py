@@ -138,8 +138,20 @@ def seed_crow_in_the_saloon(project_store: ProjectStore, repo_root: Path) -> Pro
         ),
     ]
 
+    # Copy shared shot helper once into shots/
+    common_src = templates_dir / "_saloon_shot_common.py"
+    common_dst = pdir / "shots" / "_saloon_shot_common.py"
+    common_dst.parent.mkdir(parents=True, exist_ok=True)
+    if common_src.exists():
+        shutil.copy2(common_src, common_dst)
+
     existing_shots = {s.id: s for s in project.shots}
     for sid, name, order, frames, desc, cam, light, grade in shot_defs:
+        render_src = templates_dir / f"render_{sid}.py"
+        render_dst = pdir / "shots" / sid / f"render_{sid}.py"
+        render_dst.parent.mkdir(parents=True, exist_ok=True)
+        if render_src.exists():
+            shutil.copy2(render_src, render_dst)
         prev = existing_shots.get(sid)
         summary = ShotSummary(
             id=sid,

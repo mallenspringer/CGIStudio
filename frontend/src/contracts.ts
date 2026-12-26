@@ -66,6 +66,7 @@ export interface ShotSummary {
   dirty: boolean;
   active_proxy_tier: string;
   proxy_paths: Record<string, string>;
+  thumbnails?: Record<string, string[]>;
   content_hash?: string | null;
 }
 
@@ -263,6 +264,13 @@ export interface PluginDiscoveryResponse {
   errors: { path: string; error: string }[];
 }
 
+export interface ExportItem {
+  filename: string;
+  rel_path: string;
+  size_bytes: number;
+  modified_utc: string;
+}
+
 export type WsJobEvent =
   | { type: "snapshot"; project_id: string; jobs: JobRecord[] }
   | { type: "job_enqueued"; project_id: string; job: JobRecord }
@@ -282,4 +290,15 @@ export type WsJobEvent =
       asset_id: string;
       glb_path: string;
       content_hash?: string | null;
+    }
+  | {
+      type: "shot_updated";
+      project_id: string;
+      shot: ShotSummary;
+    }
+  | {
+      type: "export_ready";
+      project_id: string;
+      export_path: string;
+      probe: Record<string, unknown>;
     };

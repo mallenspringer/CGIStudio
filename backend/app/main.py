@@ -48,6 +48,15 @@ _MIME_MAP = {
 }
 
 
+class RenderShotRequest(BaseModel):
+    tier: str = "blocking"
+    max_frames: int | None = None
+
+
+class ExportProjectRequest(BaseModel):
+    tier: str = "blocking"
+
+
 class AssetSnapshotAnnotationRequest(BaseModel):
     asset_id: str
     instruction_text: str = ""
@@ -224,6 +233,122 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # --- Vertical Slice Seeding, Media Serving, Assets & 3D Snapshot Annotations (M2) ---
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/render", response_model=JobRecord, status_code=202)
+    def render_shot_endpoint(
+        project_id: str,
+        shot_id: str,
+        req: RenderShotRequest | None = None,
+    ) -> JobRecord:
+        body = req or RenderShotRequest()
+        if body.tier not in cfg.render_tiers:
+            raise HTTPException(status_code=400, detail=f"Unknown render tier '{body.tier}'.")
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not any(s.id == shot_id for s in project.shots):
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+        runner = job_manager.get_runner(project_id)
+        return runner.enqueue(
+            kind="render_shot",
+            target_key=f"shot:{shot_id}",
+            payload={"shot_id": shot_id, "tier": body.tier, "max_frames": body.max_frames},
+            priority=50,
+        )
+
+    @app.post("/api/projects/{project_id}/render-all", response_model=list[JobRecord], status_code=202)
+    def render_all_shots_endpoint(
+        project_id: str,
+        req: RenderShotRequest | None = None,
+    ) -> list[JobRecord]:
+        body = req or RenderShotRequest()
+        if body.tier not in cfg.render_tiers:
+            raise HTTPException(status_code=400, detail=f"Unknown render tier '{body.tier}'.")
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        runner = job_manager.get_runner(project_id)
+        queued: list[JobRecord] = []
+        for idx, shot in enumerate(sorted(project.shots, key=lambda s: (s.order, s.id))):
+            queued.append(
+                runner.enqueue(
+                    kind="render_shot",
+                    target_key=f"shot:{shot.id}",
+                    payload={"shot_id": shot.id, "tier": body.tier, "max_frames": body.max_frames},
+                    priority=50 + idx,
+                )
+            )
+        return queued
+
+    @app.post("/api/projects/{project_id}/export", response_model=JobRecord, status_code=202)
+    def export_project_endpoint(
+        project_id: str,
+        req: ExportProjectRequest | None = None,
+    ) -> JobRecord:
+        body = req or ExportProjectRequest()
+        if body.tier not in cfg.render_tiers:
+            raise HTTPException(status_code=400, detail=f"Unknown render tier '{body.tier}'.")
+        try:
+            project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        runner = job_manager.get_runner(project_id)
+        return runner.enqueue(
+            kind="export_mp4",
+            target_key="project:export",
+            payload={"tier": body.tier},
+            priority=40,
+        )
+
+    @app.get("/api/projects/{project_id}/exports")
+    def list_project_exports(project_id: str) -> list[dict[str, Any]]:
+        try:
+            pdir = project_store.project_dir(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        exports_dir = pdir / "exports"
+        if not exports_dir.exists():
+            return []
+        from datetime import datetime, timezone
+
+        items: list[dict[str, Any]] = []
+        for mp4 in sorted(exports_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True):
+            stat = mp4.stat()
+            items.append(
+                {
+                    "filename": mp4.name,
+                    "rel_path": f"exports/{mp4.name}",
+                    "size_bytes": stat.st_size,
+                    "modified_utc": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+                }
+            )
+        return items
+
+    @app.get("/api/projects/{project_id}/annotations", response_model=list[AnnotationPacket])
+    def list_project_annotations(project_id: str) -> list[AnnotationPacket]:
+        try:
+            pdir = project_store.project_dir(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ann_dir = pdir / "annotations"
+        if not ann_dir.exists():
+            return []
+        packets: list[AnnotationPacket] = []
+        for pfile in sorted(ann_dir.glob("*/packet.json")):
+            try:
+                packets.append(AnnotationPacket.model_validate_json(pfile.read_text(encoding="utf-8")))
+            except Exception:
+                continue
+        packets.sort(key=lambda a: a.created_at_utc)
+        return packets
 
     @app.post("/api/projects/seed/crow-in-the-saloon", response_model=ProjectSpec)
     def seed_crow_saloon() -> ProjectSpec:

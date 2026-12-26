@@ -7,6 +7,7 @@ import hashlib
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -14,7 +15,12 @@ from ..config import StudioConfig
 from ..contracts import AssetSpec, JobKind, JobRecord, ProjectSpec, ShotSpec
 from ..db import GPU_JOB_KINDS, JobQueueStore
 from ..workers.agy_worker import AgyWorker
-from ..workers.blender_backend import BlenderBackend
+from ..workers.blender_backend import (
+    BlenderBackend,
+    assemble_project_mp4,
+    extract_shot_thumbnails,
+    probe_video,
+)
 from .project_store import ProjectStore
 
 
@@ -133,6 +139,30 @@ class ProjectJobRunner:
                 "event_count": len(res.events),
             }
 
+        def _update_shot_summary(pdir: Path, shot_id: str, updates: dict[str, Any]) -> None:
+            project_json = pdir / "project.json"
+            if not project_json.exists():
+                return
+            proj = ProjectSpec.model_validate_json(project_json.read_text(encoding="utf-8"))
+            updated_shot = None
+            new_shots = []
+            for s in proj.shots:
+                if s.id == shot_id:
+                    updated_shot = s.model_copy(update=updates)
+                    new_shots.append(updated_shot)
+                else:
+                    new_shots.append(s)
+            if updated_shot is None:
+                return
+            proj.shots = new_shots
+            tmp = project_json.with_suffix(".json.tmp")
+            tmp.write_text(proj.model_dump_json(indent=2), encoding="utf-8")
+            tmp.replace(project_json)
+            self.event_hub.publish(
+                self.project_id,
+                {"type": "shot_updated", "project_id": self.project_id, "shot": updated_shot.model_dump()},
+            )
+
         def run_render_shot(
             job: JobRecord,
             pdir: Path,
@@ -142,26 +172,129 @@ class ProjectJobRunner:
             payload = json.loads(job.payload_json or "{}")
             shot_id = str(payload["shot_id"])
             tier_name = str(payload.get("tier", "blocking"))
+            max_frames = int(payload["max_frames"]) if payload.get("max_frames") is not None else None
             tier = self.config.render_tiers[tier_name]
             spec_path = pdir / "shots" / shot_id / "shot.json"
             shot_spec = ShotSpec.model_validate_json(spec_path.read_text(encoding="utf-8"))
+
+            _update_shot_summary(pdir, shot_id, {"status": "rendering"})
+
             backend = BlenderBackend(
                 self.config.paths.blender_exe,
                 self.config.paths.ffmpeg_exe,
                 self.config.paths.ffprobe_exe,
                 project_root=pdir,
             )
-            res = backend.render_shot(shot_spec, tier, self._kit_root, progress_cb, cancel_event)
+            res = backend.render_shot(
+                shot_spec,
+                tier,
+                self._kit_root,
+                progress_cb,
+                cancel_event,
+                tier_name=tier_name,
+                max_frames=max_frames,
+            )
             if cancel_event.is_set():
+                _update_shot_summary(pdir, shot_id, {"status": "dirty"})
                 raise InterruptedError("Render canceled.")
             if not res.succeeded:
+                _update_shot_summary(pdir, shot_id, {"status": "failed"})
                 raise RuntimeError(res.error or "Render failed.")
+
+            thumb_rel_paths: list[str] = []
+            if res.frames_dir is not None:
+                thumbs = extract_shot_thumbnails(
+                    res.frames_dir,
+                    pdir / "shots" / shot_id / "thumbs",
+                    tier_name=tier_name,
+                    count=3,
+                )
+                thumb_rel_paths = [f"shots/{shot_id}/thumbs/{t.name}" for t in thumbs]
+
+            proxy_rel = f"shots/{shot_id}/proxy_{tier_name}.mp4"
+            content_hash: str | None = None
+            if res.proxy_mp4_path is not None and res.proxy_mp4_path.exists():
+                content_hash = f"sha256:{hashlib.sha256(res.proxy_mp4_path.read_bytes()).hexdigest()}"
+
+            project_json = pdir / "project.json"
+            if project_json.exists():
+                proj = ProjectSpec.model_validate_json(project_json.read_text(encoding="utf-8"))
+                cur_shot = next((s for s in proj.shots if s.id == shot_id), None)
+                if cur_shot is not None:
+                    merged_proxies = dict(cur_shot.proxy_paths)
+                    merged_proxies[tier_name] = proxy_rel
+                    merged_thumbs = dict(cur_shot.thumbnails)
+                    merged_thumbs[tier_name] = thumb_rel_paths
+                    _update_shot_summary(
+                        pdir,
+                        shot_id,
+                        {
+                            "status": "ready",
+                            "dirty": False,
+                            "active_proxy_tier": tier_name,
+                            "proxy_paths": merged_proxies,
+                            "thumbnails": merged_thumbs,
+                            "content_hash": content_hash,
+                        },
+                    )
+
             return {
                 "shot_id": shot_id,
                 "tier": tier_name,
-                "proxy_mp4_path": str(res.proxy_mp4_path) if res.proxy_mp4_path else None,
+                "proxy_mp4_path": proxy_rel,
+                "thumbnails": thumb_rel_paths,
                 "frame_count": res.frame_count,
+                "content_hash": content_hash,
             }
+
+        def run_export_mp4(
+            job: JobRecord,
+            pdir: Path,
+            progress_cb: ProgressCallback,
+            _cancel_event: threading.Event,
+        ) -> dict[str, Any]:
+            payload = json.loads(job.payload_json or "{}")
+            tier_name = str(payload.get("tier", "blocking"))
+            tier = self.config.render_tiers[tier_name]
+            project_json = pdir / "project.json"
+            proj = ProjectSpec.model_validate_json(project_json.read_text(encoding="utf-8"))
+
+            ordered_shots = sorted(proj.shots, key=lambda s: (s.order, s.id))
+            clips: list[Path] = []
+            for s in ordered_shots:
+                rel = s.proxy_paths.get(tier_name) or s.proxy_paths.get(s.active_proxy_tier)
+                if not rel:
+                    raise RuntimeError(f"Shot '{s.id}' has no rendered clip for tier '{tier_name}'.")
+                clip_path = pdir / rel
+                if not clip_path.exists():
+                    raise RuntimeError(f"Rendered clip missing on disk for shot '{s.id}': {clip_path}")
+                clips.append(clip_path)
+
+            progress_cb(0.25, f"Assembling {len(clips)} shot(s) at {tier.width}x{tier.height}...")
+            ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            out_name = f"{proj.project_id}_{tier_name}_{ts}.mp4"
+            out_mp4 = pdir / "exports" / out_name
+            assemble_project_mp4(
+                clips,
+                out_mp4,
+                width=tier.width,
+                height=tier.height,
+                fps=proj.fps,
+                ffmpeg_exe=self.config.paths.ffmpeg_exe,
+            )
+            probe = probe_video(out_mp4, self.config.paths.ffprobe_exe)
+            rel_export = f"exports/{out_name}"
+            self.event_hub.publish(
+                self.project_id,
+                {
+                    "type": "export_ready",
+                    "project_id": self.project_id,
+                    "export_path": rel_export,
+                    "probe": probe,
+                },
+            )
+            progress_cb(1.0, f"Exported MP4: {rel_export}")
+            return {"export_path": rel_export, "probe": probe}
 
         def run_build_asset(
             job: JobRecord,
@@ -232,6 +365,7 @@ class ProjectJobRunner:
             "agent_author_plugin": run_agy,
             "render_shot": run_render_shot,
             "build_asset": run_build_asset,
+            "export_mp4": run_export_mp4,
         }
 
     def enqueue(

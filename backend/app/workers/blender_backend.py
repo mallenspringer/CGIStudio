@@ -93,6 +93,90 @@ def probe_video(video_path: Path, ffprobe_exe: str = "ffprobe") -> dict[str, Any
     return json.loads(proc.stdout)
 
 
+def extract_shot_thumbnails(
+    frames_dir: Path,
+    out_dir: Path,
+    tier_name: str,
+    count: int = 3,
+    thumb_size: tuple[int, int] = (192, 108),
+) -> list[Path]:
+    """Extract evenly spaced PNG filmstrip thumbnails from rendered frames."""
+    from PIL import Image
+
+    pngs = sorted(Path(frames_dir).glob("frame_*.png"))
+    if not pngs:
+        return []
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if len(pngs) == 1 or count <= 1:
+        indices = [0]
+    else:
+        indices = [int(round(i * (len(pngs) - 1) / float(count - 1))) for i in range(count)]
+
+    written: list[Path] = []
+    for idx_out, src_idx in enumerate(indices):
+        dst = out_dir / f"{tier_name}_{idx_out}.png"
+        with Image.open(pngs[src_idx]) as img:
+            img.convert("RGB").resize(thumb_size, Image.Resampling.LANCZOS).save(dst, format="PNG")
+        written.append(dst)
+    return written
+
+
+def assemble_project_mp4(
+    clip_paths: list[Path],
+    out_mp4: Path,
+    width: int,
+    height: int,
+    fps: int = 24,
+    ffmpeg_exe: str = "ffmpeg",
+) -> Path:
+    """Concatenate ordered shot clips into a single normalized H.264 MP4 export."""
+    if not clip_paths:
+        raise ValueError("Cannot export project MP4 with zero clips.")
+
+    out_mp4 = Path(out_mp4)
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+
+    cmd = [ffmpeg_exe, "-y"]
+    for clip in clip_paths:
+        cmd.extend(["-i", str(clip)])
+
+    filter_parts: list[str] = []
+    concat_inputs: list[str] = []
+    for i in range(len(clip_paths)):
+        filter_parts.append(
+            f"[{i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps},setsar=1,format=yuv420p[v{i}]"
+        )
+        concat_inputs.append(f"[v{i}]")
+
+    filter_complex = ";".join(filter_parts) + f";{''.join(concat_inputs)}concat=n={len(clip_paths)}:v=1:a=0[outv]"
+    cmd.extend(
+        [
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[outv]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ]
+    )
+    proc = subprocess.run(cmd, shell=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg concat export failed ({proc.returncode}): {proc.stderr.strip()}")
+    return out_mp4
+
+
 class BlenderBackend:
     """Headless Blender 5.2+ renderer satisfying RenderBackend protocol."""
 
@@ -289,20 +373,25 @@ class BlenderBackend:
         kit_root: Path,
         progress_cb: Callable[[float, str], None],
         cancel_event: threading.Event,
+        tier_name: str = "blocking",
+        max_frames: int | None = None,
     ) -> ShotRenderResult:
         shot_dir = self.project_root / "shots" / shot.shot_id
         script_path = shot_dir / f"render_{shot.shot_id}.py"
         spec_path = shot_dir / "shot.json"
-        frames_dir = shot_dir / "frames" / "blocking"
-        out_mp4 = shot_dir / "proxy_blocking.mp4"
+        frames_dir = shot_dir / "frames" / tier_name
+        out_mp4 = shot_dir / f"proxy_{tier_name}.mp4"
+        extra_args = ["--max-frames", str(max_frames)] if max_frames is not None and max_frames > 0 else None
+        total = min(shot.duration_frames, max_frames) if (max_frames is not None and max_frames > 0) else shot.duration_frames
         return self.render_script_to_proxy(
             script_path=script_path,
             tier=tier,
             frames_dir=frames_dir,
             out_mp4=out_mp4,
             kit_root=kit_root,
-            total_frames=shot.duration_frames,
+            total_frames=total,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
             shot_spec_path=spec_path if spec_path.exists() else None,
+            extra_args=extra_args,
         )

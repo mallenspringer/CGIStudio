@@ -70,6 +70,7 @@ class ShotSummary(BaseModel):
     dirty: bool = True
     active_proxy_tier: str = "blocking"
     proxy_paths: dict[str, str] = Field(default_factory=dict)
+    thumbnails: dict[str, list[str]] = Field(default_factory=dict)
     content_hash: str | None = None
 
 
