@@ -126,6 +126,14 @@ class JobQueueStore:
                 ).fetchall()
         return [self._row_to_record(r) for r in rows]
 
+    def clear_finished(self) -> int:
+        """Delete succeeded, failed, and canceled jobs while preserving queued and running jobs."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM jobs WHERE status IN ('succeeded', 'failed', 'canceled')"
+            )
+            return int(cur.rowcount or 0)
+
     def acquire_next_runnable(
         self,
         active_target_keys: set[str],

@@ -1144,6 +1144,25 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    @app.delete("/api/projects/{project_id}/jobs/history")
+    def clear_job_history(project_id: str) -> dict[str, Any]:
+        try:
+            runner = job_manager.get_runner(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        cleared = runner.store.clear_finished()
+        event_hub.publish(
+            project_id,
+            {
+                "type": "snapshot",
+                "project_id": project_id,
+                "jobs": [j.model_dump() for j in runner.store.list_jobs()],
+            },
+        )
+        return {"cleared": cleared}
+
     @app.get("/api/projects/{project_id}/jobs/{job_id}", response_model=JobRecord)
     def get_job(project_id: str, job_id: str) -> JobRecord:
         try:

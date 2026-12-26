@@ -53,6 +53,7 @@ export default function App() {
   const [smokeTestingId, setSmokeTestingId] = useState<string | null>(null);
   const [expandedLogJobId, setExpandedLogJobId] = useState<string | null>(null);
   const [jobLogText, setJobLogText] = useState<string>("");
+  const [showJobHistory, setShowJobHistory] = useState<boolean>(false);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [assetCacheBust, setAssetCacheBust] = useState<Record<string, string>>({});
   const [shotCacheBust, setShotCacheBust] = useState<Record<string, string>>({});
@@ -402,6 +403,27 @@ export default function App() {
     await fetch(`/api/projects/${activeProjectId}/jobs/${jobId}/cancel`, { method: "POST" });
   };
 
+  const handleClearJobHistory = async () => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/jobs/history`, { method: "DELETE" });
+    if (res.ok) {
+      const body = (await res.json()) as { cleared: number };
+      setNotice(`Cleared ${body.cleared} finished job(s) from history.`);
+    }
+  };
+
+  const activeJobs = jobs
+    .filter((j) => j.status === "running" || j.status === "queued")
+    .sort((a, b) => {
+      if (a.status !== b.status) return a.status === "running" ? -1 : 1;
+      if (a.priority !== b.priority) return a.priority - b.priority;
+      return a.created_at.localeCompare(b.created_at);
+    });
+
+  const finishedJobs = jobs
+    .filter((j) => j.status === "succeeded" || j.status === "failed" || j.status === "canceled")
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
   const handleToggleJobLog = async (jobId: string) => {
     if (!activeProjectId) return;
     if (expandedLogJobId === jobId) {
@@ -623,6 +645,11 @@ export default function App() {
                 >
                   <Icon className="h-3.5 w-3.5" />
                   {label}
+                  {id === "queue" && activeJobs.length > 0 && (
+                    <span className="rounded-full bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] text-amber-300">
+                      {activeJobs.length}
+                    </span>
+                  )}
                 </button>
               ))}
             </div>
@@ -713,7 +740,7 @@ export default function App() {
                 <div className="space-y-4">
                   <div>
                     <div className="mb-1.5 flex items-center justify-between text-xs font-semibold">
-                      <span>Jobs</span>
+                      <span>Active ({activeJobs.length})</span>
                       <span
                         className={`rounded px-1.5 py-0.5 text-[10px] ${
                           wsConnected ? "bg-emerald-950 text-emerald-300" : "bg-zinc-800 text-zinc-400"
@@ -723,16 +750,14 @@ export default function App() {
                       </span>
                     </div>
                     <div className="space-y-1.5">
-                      {jobs.slice(-12).reverse().map((j) => (
+                      {activeJobs.map((j) => (
                         <div key={j.id} className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px]">
                           <div className="flex items-center justify-between gap-1">
                             <span className="truncate font-mono text-zinc-200">{j.kind}</span>
                             <span className="text-[10px] text-amber-300">
                               {j.status === "running" && jobEtas[j.id] !== undefined
                                 ? `~${Math.round(jobEtas[j.id])}s left`
-                                : j.result_json && j.result_json.includes('"skipped": true')
-                                  ? "cached"
-                                  : j.status}
+                                : j.status}
                             </span>
                           </div>
                           <div className="truncate font-mono text-[10px] text-zinc-500">{j.target_key}</div>
@@ -750,15 +775,13 @@ export default function App() {
                             >
                               <Terminal className="h-2.5 w-2.5" /> Log
                             </button>
-                            {(j.status === "queued" || j.status === "running") && (
-                              <button
-                                type="button"
-                                onClick={() => void handleCancelJob(j.id)}
-                                className="flex items-center gap-1 rounded border border-red-800 px-1.5 py-0.5 text-[9px] text-red-300 hover:bg-red-950"
-                              >
-                                <Square className="h-2.5 w-2.5" /> Cancel
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => void handleCancelJob(j.id)}
+                              className="flex items-center gap-1 rounded border border-red-800 px-1.5 py-0.5 text-[9px] text-red-300 hover:bg-red-950"
+                            >
+                              <Square className="h-2.5 w-2.5" /> Cancel
+                            </button>
                           </div>
                           {expandedLogJobId === j.id && (
                             <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-black p-2 font-mono text-[9px] text-zinc-300">
@@ -767,8 +790,68 @@ export default function App() {
                           )}
                         </div>
                       ))}
-                      {jobs.length === 0 && <p className="text-[11px] text-zinc-500">Queue is idle.</p>}
+                      {activeJobs.length === 0 && <p className="text-[11px] text-zinc-500">Queue is idle.</p>}
                     </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setShowJobHistory((v) => !v)}
+                        className="font-semibold text-zinc-300 hover:text-zinc-100"
+                      >
+                        {showJobHistory ? "Hide" : "Show"} History ({finishedJobs.length})
+                      </button>
+                      {finishedJobs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void handleClearJobHistory()}
+                          className="rounded border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-300 hover:bg-zinc-800"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                    {showJobHistory && (
+                      <div className="space-y-1.5">
+                        {finishedJobs.slice(0, 20).map((j) => (
+                          <div key={j.id} className="rounded border border-zinc-800/80 bg-zinc-950/70 px-2 py-1.5 text-[11px]">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="truncate font-mono text-zinc-300">{j.kind}</span>
+                              <span
+                                className={`text-[10px] ${
+                                  j.status === "failed"
+                                    ? "text-red-400"
+                                    : j.status === "canceled"
+                                      ? "text-zinc-400"
+                                      : "text-emerald-400"
+                                }`}
+                              >
+                                {j.result_json && j.result_json.includes('"skipped": true')
+                                  ? "cached"
+                                  : j.status}
+                              </span>
+                            </div>
+                            <div className="truncate font-mono text-[10px] text-zinc-500">{j.target_key}</div>
+                            <div className="mt-1 flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleJobLog(j.id)}
+                                className="flex items-center gap-1 rounded border border-zinc-700 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-800"
+                              >
+                                <Terminal className="h-2.5 w-2.5" /> Log
+                              </button>
+                            </div>
+                            {expandedLogJobId === j.id && (
+                              <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-black p-2 font-mono text-[9px] text-zinc-300">
+                                {jobLogText}
+                              </pre>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div>
