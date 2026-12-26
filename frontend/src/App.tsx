@@ -8,8 +8,10 @@ import {
   ListChecks,
   Plug,
   RefreshCw,
+  Sparkles,
   XCircle,
 } from "lucide-react";
+import ModelView from "./components/ModelView";
 import type {
   HealthResponse,
   JobRecord,
@@ -22,7 +24,7 @@ import type {
 type ViewMode = "model" | "nle";
 
 export default function App() {
-  const [viewMode, setViewMode] = useState<ViewMode>("nle");
+  const [viewMode, setViewMode] = useState<ViewMode>("model");
   const [activeTier, setActiveTier] = useState<string>("blocking");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [tiers, setTiers] = useState<Record<string, RenderTierConfig>>({});
@@ -32,7 +34,11 @@ export default function App() {
   const [newProjectTitle, setNewProjectTitle] = useState<string>("");
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [assetCacheBust, setAssetCacheBust] = useState<Record<string, string>>({});
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const activeProject = projects.find((p) => p.project_id === activeProjectId) ?? null;
 
   const loadStatus = async () => {
     setError(null);
@@ -89,6 +95,12 @@ export default function App() {
         setJobs((prev) =>
           prev.map((j) => (j.id === msg.job_id ? { ...j, progress: msg.progress } : j)),
         );
+      } else if (msg.type === "asset_updated") {
+        setAssetCacheBust((prev) => ({
+          ...prev,
+          [msg.asset_id]: msg.content_hash ?? String(Date.now()),
+        }));
+        setNotice(`Asset '${msg.asset_id}' rebuilt and refreshed in Model View.`);
       }
     };
 
@@ -96,6 +108,23 @@ export default function App() {
       ws.close();
     };
   }, [activeProjectId]);
+
+  const handleSeedCrowSaloon = async () => {
+    setError(null);
+    const res = await fetch("/api/projects/seed/crow-in-the-saloon", { method: "POST" });
+    if (!res.ok) {
+      setError(`Seed failed: ${await res.text()}`);
+      return;
+    }
+    const seeded = (await res.json()) as ProjectSpec;
+    setProjects((prev) => {
+      const rest = prev.filter((p) => p.project_id !== seeded.project_id);
+      return [...rest, seeded].sort((a, b) => a.project_id.localeCompare(b.project_id));
+    });
+    setActiveProjectId(seeded.project_id);
+    setViewMode("model");
+    setNotice("Loaded 'Crow in the Saloon' (2 assets, 5 shots).");
+  };
 
   const handleCreateProject = async () => {
     const title = newProjectTitle.trim();
@@ -113,14 +142,25 @@ export default function App() {
       body: JSON.stringify({ project_id: slug, title, fps: 24 }),
     });
     if (!res.ok) {
-      const detail = await res.text();
-      setError(`Create project failed: ${detail}`);
+      setError(`Create project failed: ${await res.text()}`);
       return;
     }
     const created = (await res.json()) as ProjectSpec;
     setProjects((prev) => [...prev, created].sort((a, b) => a.project_id.localeCompare(b.project_id)));
     setActiveProjectId(created.project_id);
     setNewProjectTitle("");
+  };
+
+  const handleBuildAsset = async (assetId: string) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/assets/${assetId}/build`, {
+      method: "POST",
+    });
+    if (!res.ok) {
+      setError(`Build asset failed: ${await res.text()}`);
+      return;
+    }
+    setNotice(`Queued Blender 5.2 build for '${assetId}'.`);
   };
 
   return (
@@ -131,8 +171,16 @@ export default function App() {
           <Film className="h-5 w-5 text-amber-400" />
           <span className="font-semibold tracking-tight">CGIStudio</span>
           <span className="rounded bg-zinc-800 px-2 py-0.5 text-xs text-zinc-400">
-            M1 Core Services
+            M2 Model View
           </span>
+          <button
+            type="button"
+            onClick={() => void handleSeedCrowSaloon()}
+            className="flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
+          >
+            <Sparkles className="h-3 w-3" />
+            Seed Crow in the Saloon
+          </button>
         </div>
 
         <div className="flex items-center gap-1 rounded-md bg-zinc-950 p-1">
@@ -193,176 +241,211 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="grid flex-1 grid-cols-1 gap-5 overflow-auto p-5 lg:grid-cols-2">
-        {error && (
-          <div className="col-span-full rounded border border-red-900/70 bg-red-950/50 px-3 py-2 text-xs text-red-200">
-            {error}
-          </div>
-        )}
+      {(error || notice) && (
+        <div
+          className={`shrink-0 border-b px-4 py-1.5 text-xs ${
+            error
+              ? "border-red-900/70 bg-red-950/60 text-red-200"
+              : "border-emerald-900/70 bg-emerald-950/50 text-emerald-200"
+          }`}
+        >
+          {error ?? notice}
+        </div>
+      )}
 
-        {/* Projects */}
-        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-              <FolderPlus className="h-4 w-4 text-amber-400" />
-              Projects
-            </h2>
-            <span className="text-[11px] text-zinc-400">{projects.length} local</span>
-          </div>
-
-          <div className="mb-3 flex gap-2">
-            <input
-              type="text"
-              value={newProjectTitle}
-              onChange={(e) => setNewProjectTitle(e.target.value)}
-              placeholder="New project title..."
-              className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500"
+      {viewMode === "model" && activeProject ? (
+        <div className="flex min-h-0 flex-1">
+          <div className="min-w-0 flex-1">
+            <ModelView
+              projectId={activeProject.project_id}
+              assets={activeProject.assets}
+              plugins={plugins.plugins}
+              assetCacheBust={assetCacheBust}
+              onBuildAsset={handleBuildAsset}
+              onNotify={(m) => {
+                setError(null);
+                setNotice(m);
+              }}
             />
-            <button
-              type="button"
-              onClick={() => void handleCreateProject()}
-              className="rounded bg-amber-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-amber-400"
-            >
-              Create
-            </button>
           </div>
-
-          <div className="space-y-1.5">
-            {projects.map((p) => (
-              <button
-                key={p.project_id}
-                type="button"
-                onClick={() => setActiveProjectId(p.project_id)}
-                className={`flex w-full items-center justify-between rounded border px-3 py-2 text-left text-xs ${
-                  activeProjectId === p.project_id
-                    ? "border-amber-500 bg-amber-500/10"
-                    : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
-                }`}
-              >
-                <span className="font-medium text-zinc-100">{p.title}</span>
-                <span className="font-mono text-[11px] text-zinc-400">
-                  {p.scenes.length}s / {p.shots.length}sh · {p.fps}fps
+          <aside className="flex w-72 shrink-0 flex-col gap-3 overflow-auto border-l border-zinc-800 bg-zinc-900/60 p-3">
+            <div>
+              <div className="mb-1.5 flex items-center justify-between text-xs font-semibold">
+                <span className="flex items-center gap-1.5">
+                  <ListChecks className="h-3.5 w-3.5 text-amber-400" />
+                  Queue
                 </span>
-              </button>
-            ))}
-            {projects.length === 0 && (
-              <p className="text-xs text-zinc-500">No projects yet. Create one above.</p>
-            )}
-          </div>
-        </section>
-
-        {/* Live Queue & Logs */}
-        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-              <ListChecks className="h-4 w-4 text-amber-400" />
-              Job Queue {activeProjectId ? `· ${activeProjectId}` : ""}
-            </h2>
-            <span
-              className={`rounded px-2 py-0.5 text-[10px] font-medium ${
-                wsConnected ? "bg-emerald-950 text-emerald-300" : "bg-zinc-800 text-zinc-400"
-              }`}
-            >
-              {wsConnected ? "WS Live" : "WS Offline"}
-            </span>
-          </div>
-
-          <div className="space-y-1.5">
-            {jobs.map((job) => (
-              <div
-                key={job.id}
-                className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-medium text-zinc-200">
-                    {job.kind} <span className="font-mono text-zinc-400">({job.target_key})</span>
-                  </span>
-                  <span className="text-[11px] text-amber-300">{job.status}</span>
-                </div>
-                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded bg-zinc-800">
-                  <div
-                    className="h-full bg-amber-500 transition-all"
-                    style={{ width: `${Math.round(job.progress * 100)}%` }}
-                  />
-                </div>
+                <span className={`rounded px-1.5 py-0.5 text-[10px] ${wsConnected ? "bg-emerald-950 text-emerald-300" : "bg-zinc-800 text-zinc-400"}`}>
+                  {wsConnected ? "Live" : "Offline"}
+                </span>
               </div>
-            ))}
-            {jobs.length === 0 && (
-              <p className="text-xs text-zinc-500">
-                {activeProjectId ? "Queue is idle." : "Select a project to stream jobs."}
-              </p>
-            )}
-          </div>
-        </section>
-
-        {/* Discovered Plugins */}
-        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
-              <Plug className="h-4 w-4 text-amber-400" />
-              Kit Plugins (cgi-studio-kit)
-            </h2>
-            <span className="text-[11px] text-zinc-400">{plugins.plugins.length} loaded</span>
-          </div>
-
-          <div className="space-y-2">
-            {plugins.plugins.map((pl) => (
-              <div
-                key={pl.id}
-                className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-zinc-100">{pl.name}</span>
-                  <span className="font-mono text-[10px] text-zinc-400">
-                    {pl.engine} · v{pl.version}
-                  </span>
-                </div>
-                <p className="mt-1 text-[11px] text-zinc-400">{pl.description}</p>
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {pl.operations.map((op) => (
-                    <span
-                      key={op.id}
-                      className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300"
-                    >
-                      {op.id}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* Toolchain Status */}
-        <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
-          <h2 className="mb-3 text-sm font-semibold text-zinc-100">
-            Toolchain &amp; Render Tiers
-          </h2>
-
-          <div className="space-y-1.5">
-            {health &&
-              Object.entries(health.tools).map(([name, info]) => (
-                <div
-                  key={name}
-                  className="flex items-center justify-between rounded border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs"
-                >
-                  <div className="flex items-center gap-2">
-                    {info.available ? (
-                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                    ) : (
-                      <XCircle className="h-3.5 w-3.5 text-red-400" />
-                    )}
-                    <span className="font-medium text-zinc-200">{name}</span>
+              <div className="space-y-1.5">
+                {jobs.slice(-8).reverse().map((j) => (
+                  <div key={j.id} className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px]">
+                    <div className="flex justify-between">
+                      <span className="font-mono text-zinc-200">{j.kind}</span>
+                      <span className="text-amber-300">{j.status}</span>
+                    </div>
+                    <div className="truncate font-mono text-[10px] text-zinc-500">{j.target_key}</div>
                   </div>
-                  <span className="max-w-[60%] truncate font-mono text-[10px] text-zinc-400">
-                    {info.path}
+                ))}
+                {jobs.length === 0 && <p className="text-[11px] text-zinc-500">Queue is idle.</p>}
+              </div>
+            </div>
+
+            <div>
+              <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold">
+                <Plug className="h-3.5 w-3.5 text-amber-400" />
+                Kit Plugins ({plugins.plugins.length})
+              </div>
+              <div className="space-y-1.5">
+                {plugins.plugins.map((pl) => (
+                  <div key={pl.id} className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px]">
+                    <div className="font-medium text-zinc-200">{pl.name}</div>
+                    <div className="font-mono text-[10px] text-zinc-500">{pl.engine} · v{pl.version}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </aside>
+        </div>
+      ) : (
+        <main className="grid flex-1 grid-cols-1 gap-5 overflow-auto p-5 lg:grid-cols-2">
+          {/* Projects */}
+          <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <FolderPlus className="h-4 w-4 text-amber-400" />
+                Projects
+              </h2>
+              <span className="text-[11px] text-zinc-400">{projects.length} local</span>
+            </div>
+
+            <div className="mb-3 flex gap-2">
+              <input
+                type="text"
+                value={newProjectTitle}
+                onChange={(e) => setNewProjectTitle(e.target.value)}
+                placeholder="New project title..."
+                className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500"
+              />
+              <button
+                type="button"
+                onClick={() => void handleCreateProject()}
+                className="rounded bg-amber-500 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-amber-400"
+              >
+                Create
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              {projects.map((p) => (
+                <button
+                  key={p.project_id}
+                  type="button"
+                  onClick={() => setActiveProjectId(p.project_id)}
+                  className={`flex w-full items-center justify-between rounded border px-3 py-2 text-left text-xs ${
+                    activeProjectId === p.project_id
+                      ? "border-amber-500 bg-amber-500/10"
+                      : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
+                  }`}
+                >
+                  <span className="font-medium text-zinc-100">{p.title}</span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {p.scenes.length}s / {p.shots.length}sh · {p.fps}fps
                   </span>
+                </button>
+              ))}
+              {projects.length === 0 && (
+                <p className="text-xs text-zinc-500">
+                  No projects yet. Click &ldquo;Seed Crow in the Saloon&rdquo; above or create one.
+                </p>
+              )}
+            </div>
+          </section>
+
+          {/* Live Queue */}
+          <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <ListChecks className="h-4 w-4 text-amber-400" />
+                Job Queue {activeProjectId ? `· ${activeProjectId}` : ""}
+              </h2>
+              <span className={`rounded px-2 py-0.5 text-[10px] font-medium ${wsConnected ? "bg-emerald-950 text-emerald-300" : "bg-zinc-800 text-zinc-400"}`}>
+                {wsConnected ? "WS Live" : "WS Offline"}
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              {jobs.map((job) => (
+                <div key={job.id} className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-zinc-200">
+                      {job.kind} <span className="font-mono text-zinc-400">({job.target_key})</span>
+                    </span>
+                    <span className="text-[11px] text-amber-300">{job.status}</span>
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded bg-zinc-800">
+                    <div className="h-full bg-amber-500 transition-all" style={{ width: `${Math.round(job.progress * 100)}%` }} />
+                  </div>
                 </div>
               ))}
-          </div>
-        </section>
-      </main>
+              {jobs.length === 0 && (
+                <p className="text-xs text-zinc-500">{activeProjectId ? "Queue is idle." : "Select a project to stream jobs."}</p>
+              )}
+            </div>
+          </section>
+
+          {/* Discovered Plugins */}
+          <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Plug className="h-4 w-4 text-amber-400" />
+                Kit Plugins (cgi-studio-kit)
+              </h2>
+              <span className="text-[11px] text-zinc-400">{plugins.plugins.length} loaded</span>
+            </div>
+
+            <div className="space-y-2">
+              {plugins.plugins.map((pl) => (
+                <div key={pl.id} className="rounded border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-zinc-100">{pl.name}</span>
+                    <span className="font-mono text-[10px] text-zinc-400">
+                      {pl.engine} · v{pl.version}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-zinc-400">{pl.description}</p>
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {pl.operations.map((op) => (
+                      <span key={op.id} className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                        {op.id}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          {/* Toolchain */}
+          <section className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-4">
+            <h2 className="mb-3 text-sm font-semibold text-zinc-100">Toolchain &amp; Render Tiers</h2>
+            <div className="space-y-1.5">
+              {health &&
+                Object.entries(health.tools).map(([name, info]) => (
+                  <div key={name} className="flex items-center justify-between rounded border border-zinc-800 bg-zinc-950 px-3 py-1.5 text-xs">
+                    <div className="flex items-center gap-2">
+                      {info.available ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" /> : <XCircle className="h-3.5 w-3.5 text-red-400" />}
+                      <span className="font-medium text-zinc-200">{name}</span>
+                    </div>
+                    <span className="max-w-[60%] truncate font-mono text-[10px] text-zinc-400">{info.path}</span>
+                  </div>
+                ))}
+            </div>
+          </section>
+        </main>
+      )}
     </div>
   );
 }

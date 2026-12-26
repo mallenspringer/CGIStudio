@@ -10,10 +10,13 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from .config import RenderTierConfig, StudioConfig, load_studio_config
+from .config import RenderTierConfig, StudioConfig, default_repo_root, load_studio_config
 from .contracts import (
+    AnnotationPacket,
+    DrawnStroke,
     JobKind,
     JobRecord,
     JobStatus,
@@ -21,12 +24,37 @@ from .contracts import (
     ProjectSpec,
     RenderBackendName,
     SceneSpec,
+    SelectedPluginRef,
     ShotSpec,
     ShotSummary,
 )
+from .services.annotation_service import save_asset_snapshot_annotation
+from .services.crow_saloon_seeder import seed_crow_in_the_saloon
 from .services.job_runner import EventHub, JobHandler, JobManager
 from .services.plugin_discovery import PluginDiscoveryResult, PluginDiscoveryService
 from .services.project_store import ProjectStore
+
+
+_MIME_MAP = {
+    ".glb": "model/gltf-binary",
+    ".gltf": "model/gltf+json",
+    ".mp4": "video/mp4",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".json": "application/json",
+    ".wav": "audio/wav",
+    ".webm": "video/webm",
+}
+
+
+class AssetSnapshotAnnotationRequest(BaseModel):
+    asset_id: str
+    instruction_text: str = ""
+    snapshot_data_url: str
+    drawn_strokes_json: list[DrawnStroke] = Field(default_factory=list)
+    selected_plugins: list[SelectedPluginRef] = Field(default_factory=list)
+    author_plugin_request: bool = False
 
 
 class CreateProjectRequest(BaseModel):
@@ -194,6 +222,85 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    # --- Vertical Slice Seeding, Media Serving, Assets & 3D Snapshot Annotations (M2) ---
+
+    @app.post("/api/projects/seed/crow-in-the-saloon", response_model=ProjectSpec)
+    def seed_crow_saloon() -> ProjectSpec:
+        return seed_crow_in_the_saloon(project_store, default_repo_root())
+
+    @app.get("/api/projects/{project_id}/files/{file_path:path}")
+    def serve_project_file(project_id: str, file_path: str) -> FileResponse:
+        try:
+            target = project_store.resolve_project_file(project_id, file_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"File not found: '{file_path}'.")
+        media_type = _MIME_MAP.get(target.suffix.lower())
+        return FileResponse(path=str(target), media_type=media_type)
+
+    @app.post("/api/projects/{project_id}/assets/{asset_id}/build", response_model=JobRecord, status_code=202)
+    def enqueue_asset_build(project_id: str, asset_id: str) -> JobRecord:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        asset = next((a for a in project.assets if a.id == asset_id), None)
+        if asset is None:
+            raise HTTPException(status_code=404, detail=f"Asset '{asset_id}' not found.")
+        runner = job_manager.get_runner(project_id)
+        return runner.enqueue(
+            kind="build_asset",
+            target_key=f"asset:{asset_id}",
+            payload={"asset": asset.model_dump()},
+            priority=50,
+        )
+
+    @app.post("/api/projects/{project_id}/annotations/asset-snapshot", status_code=202)
+    def create_asset_snapshot_annotation(
+        project_id: str, req: AssetSnapshotAnnotationRequest
+    ) -> dict[str, Any]:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if not any(a.id == req.asset_id for a in project.assets):
+            raise HTTPException(status_code=404, detail=f"Asset '{req.asset_id}' not found.")
+
+        pdir = project_store.project_dir(project_id)
+        packet: AnnotationPacket = save_asset_snapshot_annotation(
+            project_dir=pdir,
+            project_id=project_id,
+            asset_id=req.asset_id,
+            instruction_text=req.instruction_text,
+            snapshot_data_url=req.snapshot_data_url,
+            strokes=req.drawn_strokes_json,
+            selected_plugins=req.selected_plugins,
+            author_plugin_request=req.author_plugin_request,
+        )
+        runner = job_manager.get_runner(project_id)
+        plugin_list = ", ".join(p.plugin_id for p in req.selected_plugins) or "none"
+        prompt = (
+            f"Apply director asset annotation {packet.annotation_id} to asset '{req.asset_id}' "
+            f"using packet at {packet.annotation_id}/packet.json and image {packet.annotated_frame_path}. "
+            f"Selected plugins: {plugin_list}. Instruction: {req.instruction_text}"
+        )
+        job = runner.enqueue(
+            kind="agent_annotate",
+            target_key=f"asset:{req.asset_id}",
+            payload={
+                "annotation_id": packet.annotation_id,
+                "asset_id": req.asset_id,
+                "prompt": prompt,
+            },
+            priority=60,
+        )
+        return {"annotation": packet.model_dump(), "job": job.model_dump()}
 
     @app.put("/api/projects/{project_id}/shots/{shot_id}/spec", response_model=ShotSpec)
     def put_shot_spec(project_id: str, shot_id: str, shot_spec: ShotSpec) -> ShotSpec:

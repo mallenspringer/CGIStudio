@@ -275,4 +275,11 @@ export type WsJobEvent =
       progress: number;
       line: string;
     }
-  | { type: "job_finished"; project_id: string; job: JobRecord };
+  | { type: "job_finished"; project_id: string; job: JobRecord }
+  | {
+      type: "asset_updated";
+      project_id: string;
+      asset_id: string;
+      glb_path: string;
+      content_hash?: string | null;
+    };

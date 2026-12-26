@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import StudioConfig
-from ..contracts import AssetSpec, JobKind, JobRecord, ShotSpec
+from ..contracts import AssetSpec, JobKind, JobRecord, ProjectSpec, ShotSpec
 from ..db import GPU_JOB_KINDS, JobQueueStore
 from ..workers.agy_worker import AgyWorker
 from ..workers.blender_backend import BlenderBackend
@@ -180,10 +181,49 @@ class ProjectJobRunner:
             res = backend.build_asset(asset, self._kit_root, lambda line: progress_cb(0.5, line))
             if not res.succeeded:
                 raise RuntimeError(res.error or "Asset build failed.")
+
+            glb_hash: str | None = None
+            if res.glb_path is not None and res.glb_path.exists():
+                digest = hashlib.sha256(res.glb_path.read_bytes()).hexdigest()
+                glb_hash = f"sha256:{digest}"
+
+            project_json = pdir / "project.json"
+            if project_json.exists():
+                proj = ProjectSpec.model_validate_json(project_json.read_text(encoding="utf-8"))
+                updated_assets = []
+                for existing in proj.assets:
+                    if existing.id == asset.id:
+                        updated_assets.append(
+                            existing.model_copy(
+                                update={
+                                    "blend_path": asset.blend_path or f"assets/{asset.id}/{asset.id}.blend",
+                                    "glb_path": asset.glb_path or f"assets/{asset.id}/{asset.id}.glb",
+                                    "content_hash": glb_hash,
+                                }
+                            )
+                        )
+                    else:
+                        updated_assets.append(existing)
+                proj.assets = updated_assets
+                tmp = project_json.with_suffix(".json.tmp")
+                tmp.write_text(proj.model_dump_json(indent=2), encoding="utf-8")
+                tmp.replace(project_json)
+
+            self.event_hub.publish(
+                self.project_id,
+                {
+                    "type": "asset_updated",
+                    "project_id": self.project_id,
+                    "asset_id": asset.id,
+                    "glb_path": asset.glb_path or f"assets/{asset.id}/{asset.id}.glb",
+                    "content_hash": glb_hash,
+                },
+            )
             return {
                 "asset_id": asset.id,
                 "blend_path": str(res.blend_path) if res.blend_path else None,
                 "glb_path": str(res.glb_path) if res.glb_path else None,
+                "content_hash": glb_hash,
             }
 
         return {
