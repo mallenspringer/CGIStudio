@@ -13,12 +13,22 @@ New-Item -ItemType Directory -Force -Path $whisperDir | Out-Null
 
 Write-Output "=== CGIStudio: Installing local whisper.cpp ==="
 
-# 1. Fetch latest whisper.cpp release metadata from GitHub
-Write-Output "Checking latest whisper.cpp release..."
-$release = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/whisper.cpp/releases/latest" -Headers @{ "User-Agent" = "CGIStudio-Installer" }
-$asset = $release.assets | Where-Object { $_.name -eq "whisper-bin-x64.zip" } | Select-Object -First 1
+# 1. Fetch most recent whisper.cpp release containing whisper-bin-x64.zip
+# (Recent v1.9.x tags have 0 assets; prebuilt Windows binaries are attached to bXXXX releases.)
+Write-Output "Checking recent whisper.cpp releases for Windows x64 binary..."
+$releases = Invoke-RestMethod -Uri "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=15" -Headers @{ "User-Agent" = "CGIStudio-Installer" }
+$release = $null
+$asset = $null
+foreach ($rel in $releases) {
+  $candidate = $rel.assets | Where-Object { $_.name -eq "whisper-bin-x64.zip" } | Select-Object -First 1
+  if ($candidate) {
+    $release = $rel
+    $asset = $candidate
+    break
+  }
+}
 if (-not $asset) {
-  throw "Could not find whisper-bin-x64.zip in latest whisper.cpp release ($($release.tag_name))."
+  throw "Could not find whisper-bin-x64.zip in the last 15 whisper.cpp releases."
 }
 
 Write-Output "Downloading $($asset.name) ($($release.tag_name))..."
