@@ -50,6 +50,7 @@ interface NleViewProps {
   onRenderShot: (shotId: string, tier: string, forceRerender?: boolean) => Promise<void>;
   onRenderAll: (tier: string, forceRerender?: boolean) => Promise<void>;
   onApplyGradingPreset: (shotId: string, presetId: string) => Promise<void>;
+  onChangeShotBackend: (shotId: string, backend: "blender" | "godot") => Promise<void>;
   onExportMp4: (tier: string) => Promise<void>;
   onUploadAudio: (file: File) => Promise<void>;
   onGenerateDemoBeat: () => Promise<void>;
@@ -148,6 +149,7 @@ export default function NleView({
   onRenderShot,
   onRenderAll,
   onApplyGradingPreset,
+  onChangeShotBackend,
   onExportMp4,
   onUploadAudio,
   onGenerateDemoBeat,
@@ -965,6 +967,20 @@ export default function NleView({
               {annotating ? "Cancel Annotate" : "Annotate Frame"}
             </button>
           )}
+          {selectedShot && (
+            <select
+              aria-label="Shot Render Backend"
+              value={selectedShot.backend}
+              onChange={(e) =>
+                void onChangeShotBackend(selectedShot.id, e.target.value as "blender" | "godot")
+              }
+              className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+              title="Choose rendering engine for the active shot (Blender 5.2 or Godot 4.7 Movie Maker)"
+            >
+              <option value="blender">Blender</option>
+              <option value="godot">Godot 4.7</option>
+            </select>
+          )}
           {selectedShot && gradingPresets.length > 0 && (
             <select
               aria-label="AgX Grading Preset"
@@ -1102,6 +1118,7 @@ export default function NleView({
                       <span className="truncate font-semibold">{shot.name}</span>
                       <span className="truncate font-mono text-[9px] text-zinc-400">
                         {(shot.duration_frames / project.fps).toFixed(1)}s ·{" "}
+                        {shot.backend === "godot" ? "godot · " : ""}
                         {runPct !== undefined ? `${Math.round(runPct * 100)}%` : shot.status}
                       </span>
                     </button>

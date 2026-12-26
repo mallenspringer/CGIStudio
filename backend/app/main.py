@@ -79,6 +79,10 @@ class ApplyGradingPresetRequest(BaseModel):
     preset_id: str
 
 
+class UpdateShotBackendRequest(BaseModel):
+    backend: RenderBackendName
+
+
 GRADING_PRESETS: list[dict[str, Any]] = [
     {
         "id": "western_master",
@@ -263,9 +267,10 @@ def create_app(
             "status": "ok",
             "app": "CGIStudio",
             "milestone": "M0",
-            "capabilities": ["projects", "plugins", "job_queue", "websocket", "audio", "voice"],
+            "capabilities": ["projects", "plugins", "job_queue", "websocket", "audio", "voice", "godot"],
             "tools": {
                 "blender": _check_executable(cfg.paths.blender_exe),
+                "godot": _check_executable(cfg.paths.godot_console_exe),
                 "ffmpeg": _check_executable(cfg.paths.ffmpeg_exe),
                 "ffprobe": _check_executable(cfg.paths.ffprobe_exe),
                 "agy": _check_executable(cfg.paths.agy_cli_exe),
@@ -502,6 +507,38 @@ def create_app(
                 {"type": "shot_updated", "project_id": project_id, "shot": updated_shot.model_dump()},
             )
         return updated_spec
+
+    @app.patch("/api/projects/{project_id}/shots/{shot_id}/backend", response_model=ShotSummary)
+    def update_shot_backend(
+        project_id: str,
+        shot_id: str,
+        req: UpdateShotBackendRequest,
+    ) -> ShotSummary:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        updated_shot = None
+        for idx, s in enumerate(project.shots):
+            if s.id == shot_id:
+                updated_shot = s.model_copy(
+                    update={"backend": req.backend, "dirty": True, "status": "dirty"}
+                )
+                project.shots[idx] = updated_shot
+                break
+        if updated_shot is None:
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        event_hub.publish(
+            project_id,
+            {"type": "shot_updated", "project_id": project_id, "shot": updated_shot.model_dump()},
+        )
+        return updated_shot
 
     @app.post("/api/projects/{project_id}/render-all", response_model=list[JobRecord], status_code=202)
     def render_all_shots_endpoint(

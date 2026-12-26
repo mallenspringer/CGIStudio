@@ -24,6 +24,7 @@ from ..workers.blender_backend import (
     extract_shot_thumbnails,
     probe_video,
 )
+from ..workers.godot_backend import GodotBackend
 from .audio_service import analyze_audio_wav
 from .plugin_discovery import PluginDiscoveryService
 from .plugin_validator import smoke_test_blender_plugin
@@ -41,10 +42,11 @@ def compute_shot_input_hash(
     tier_name: str,
     tier_dump: dict[str, Any],
     max_frames: int | None = None,
+    backend_name: str = "blender",
 ) -> str:
-    """Compute a deterministic SHA-256 hash over shot spec, script, referenced assets, and tier config."""
+    """Compute a deterministic SHA-256 hash over shot spec, script, backend, referenced assets, and tier config."""
     h = hashlib.sha256()
-    h.update(f"tier={tier_name}|max_frames={max_frames}".encode("utf-8"))
+    h.update(f"backend={backend_name}|tier={tier_name}|max_frames={max_frames}".encode("utf-8"))
     h.update(json.dumps(tier_dump, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     h.update(shot_spec.model_dump_json().encode("utf-8"))
 
@@ -402,6 +404,11 @@ class ProjectJobRunner:
                 if proj_before is not None
                 else None
             )
+            backend_name = (
+                cur_shot_before.backend
+                if cur_shot_before is not None
+                else (proj_before.default_backend if proj_before is not None else "blender")
+            )
             input_hash = (
                 compute_shot_input_hash(
                     pdir,
@@ -410,6 +417,7 @@ class ProjectJobRunner:
                     tier_name,
                     tier.model_dump(),
                     max_frames=max_frames,
+                    backend_name=backend_name,
                 )
                 if proj_before is not None
                 else None
@@ -438,12 +446,20 @@ class ProjectJobRunner:
 
             _update_shot_summary(pdir, shot_id, {"status": "rendering"})
 
-            backend = BlenderBackend(
-                self.config.paths.blender_exe,
-                self.config.paths.ffmpeg_exe,
-                self.config.paths.ffprobe_exe,
-                project_root=pdir,
-            )
+            if backend_name == "godot":
+                backend = GodotBackend(
+                    self.config.paths.godot_console_exe,
+                    self.config.paths.ffmpeg_exe,
+                    self.config.paths.ffprobe_exe,
+                    project_root=pdir,
+                )
+            else:
+                backend = BlenderBackend(
+                    self.config.paths.blender_exe,
+                    self.config.paths.ffmpeg_exe,
+                    self.config.paths.ffprobe_exe,
+                    project_root=pdir,
+                )
             res = backend.render_shot(
                 shot_spec,
                 tier,
@@ -575,12 +591,20 @@ class ProjectJobRunner:
             _ = cancel_event
             payload = json.loads(job.payload_json or "{}")
             asset = AssetSpec.model_validate(payload["asset"])
-            backend = BlenderBackend(
-                self.config.paths.blender_exe,
-                self.config.paths.ffmpeg_exe,
-                self.config.paths.ffprobe_exe,
-                project_root=pdir,
-            )
+            if backend_name == "godot":
+                backend = GodotBackend(
+                    self.config.paths.godot_console_exe,
+                    self.config.paths.ffmpeg_exe,
+                    self.config.paths.ffprobe_exe,
+                    project_root=pdir,
+                )
+            else:
+                backend = BlenderBackend(
+                    self.config.paths.blender_exe,
+                    self.config.paths.ffmpeg_exe,
+                    self.config.paths.ffprobe_exe,
+                    project_root=pdir,
+                )
             res = backend.build_asset(asset, self._kit_root, lambda line: progress_cb(0.5, line))
             if not res.succeeded:
                 raise RuntimeError(res.error or "Asset build failed.")

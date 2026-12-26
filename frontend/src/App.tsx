@@ -301,6 +301,20 @@ export default function App() {
     setNotice(`Applied grading preset '${presetId}' to ${shotId}. Re-render to preview.`);
   };
 
+  const handleChangeShotBackend = async (shotId: string, backend: "blender" | "godot") => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/shots/${shotId}/backend`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ backend }),
+    });
+    if (!res.ok) {
+      setError(`Backend switch failed: ${await res.text()}`);
+      return;
+    }
+    setNotice(`Shot ${shotId} set to '${backend}' backend. Re-render to preview.`);
+  };
+
   const handleExportMp4 = async (tier: string) => {
     if (!activeProjectId) return;
     const res = await fetch(`/api/projects/${activeProjectId}/export`, {
@@ -573,6 +587,7 @@ export default function App() {
                 onRenderShot={handleRenderShot}
                 onRenderAll={handleRenderAll}
                 onApplyGradingPreset={handleApplyGradingPreset}
+                onChangeShotBackend={handleChangeShotBackend}
                 onExportMp4={handleExportMp4}
                 onUploadAudio={handleUploadAudio}
                 onGenerateDemoBeat={handleGenerateDemoBeat}
