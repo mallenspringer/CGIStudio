@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,6 +109,46 @@ class ProjectJobRunner:
         self._dispatcher.start()
 
     def _build_default_handlers(self) -> dict[str, JobHandler]:
+        def _append_chat_message(
+            pdir: Path,
+            role: str,
+            text: str,
+            job_id: str | None = None,
+            conversation_id: str | None = None,
+        ) -> dict[str, Any]:
+            chat_file = pdir / "chat_history.json"
+            data: dict[str, Any] = {"conversation_id": None, "messages": []}
+            if chat_file.exists():
+                try:
+                    data = json.loads(chat_file.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+            msg = {
+                "id": f"msg_{uuid.uuid4().hex[:10]}",
+                "role": role,
+                "text": text,
+                "job_id": job_id,
+                "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
+            messages = list(data.get("messages", []))
+            messages.append(msg)
+            data["messages"] = messages
+            if conversation_id:
+                data["conversation_id"] = conversation_id
+            tmp = chat_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            tmp.replace(chat_file)
+            self.event_hub.publish(
+                self.project_id,
+                {
+                    "type": "chat_message",
+                    "project_id": self.project_id,
+                    "message": msg,
+                    "conversation_id": data.get("conversation_id"),
+                },
+            )
+            return msg
+
         def run_agy(
             job: JobRecord,
             pdir: Path,
@@ -116,27 +158,91 @@ class ProjectJobRunner:
             payload = json.loads(job.payload_json or "{}")
             prompt = str(payload.get("prompt", ""))
             conv_id = payload.get("conversation_id")
+            shot_id = payload.get("shot_id")
+            asset_id = payload.get("asset_id")
+            use_mock = (
+                self._mock_agy
+                or bool(payload.get("mock", False))
+                or os.environ.get("CGISTUDIO_MOCK_AGY") == "1"
+            )
+
+            if job.kind == "agent_annotate" and isinstance(shot_id, str) and shot_id:
+                _update_shot_summary(pdir, shot_id, {"status": "agent_editing"})
+
             worker = AgyWorker(
                 self.config.paths.agy_cli_exe,
                 self._kit_root,
-                mock_mode=self._mock_agy or bool(payload.get("mock", False)),
+                mock_mode=use_mock,
             )
-            res = worker.run_prompt(
-                prompt=prompt,
-                project_root=pdir,
-                log_cb=lambda line: progress_cb(job.progress, line),
-                cancel_event=cancel_event,
-                conversation_id=conv_id if isinstance(conv_id, str) else None,
-                unattended=bool(payload.get("unattended", False)),
-            )
+            try:
+                res = worker.run_prompt(
+                    prompt=prompt,
+                    project_root=pdir,
+                    log_cb=lambda line: progress_cb(job.progress, line),
+                    cancel_event=cancel_event,
+                    conversation_id=conv_id if isinstance(conv_id, str) else None,
+                    unattended=bool(payload.get("unattended", True)),
+                )
+            except Exception:
+                if job.kind == "agent_annotate" and isinstance(shot_id, str) and shot_id:
+                    _update_shot_summary(pdir, shot_id, {"status": "dirty"})
+                raise
+
             if cancel_event.is_set():
+                if job.kind == "agent_annotate" and isinstance(shot_id, str) and shot_id:
+                    _update_shot_summary(pdir, shot_id, {"status": "dirty"})
                 raise InterruptedError("Job canceled.")
             if not res.succeeded:
+                if job.kind == "agent_annotate" and isinstance(shot_id, str) and shot_id:
+                    _update_shot_summary(pdir, shot_id, {"status": "dirty"})
                 raise RuntimeError(res.error or f"agy exited with {res.exit_code}")
+
+            chained_job_id: str | None = None
+            if job.kind == "agent_annotate" and isinstance(shot_id, str) and shot_id:
+                if payload.get("auto_render", True):
+                    tier = str(payload.get("requested_render_tier", "blocking"))
+                    chained = self.enqueue(
+                        kind="render_shot",
+                        target_key=f"shot:{shot_id}",
+                        payload={
+                            "shot_id": shot_id,
+                            "tier": tier,
+                            "max_frames": payload.get("max_frames"),
+                        },
+                        priority=45,
+                    )
+                    chained_job_id = chained.id
+                else:
+                    _update_shot_summary(pdir, shot_id, {"status": "dirty"})
+            elif job.kind == "agent_annotate" and isinstance(asset_id, str) and asset_id:
+                if payload.get("auto_rebuild", False):
+                    proj_file = pdir / "project.json"
+                    if proj_file.exists():
+                        proj = ProjectSpec.model_validate_json(proj_file.read_text(encoding="utf-8"))
+                        asset = next((a for a in proj.assets if a.id == asset_id), None)
+                        if asset is not None:
+                            chained = self.enqueue(
+                                kind="build_asset",
+                                target_key=f"asset:{asset_id}",
+                                payload={"asset": asset.model_dump()},
+                                priority=45,
+                            )
+                            chained_job_id = chained.id
+            elif job.kind in ("agent_chat", "agent_author_plugin"):
+                reply_text = res.output_text or "(Completed with no text output.)"
+                _append_chat_message(
+                    pdir,
+                    role="assistant",
+                    text=reply_text,
+                    job_id=job.id,
+                    conversation_id=res.conversation_id,
+                )
+
             return {
                 "output_text": res.output_text,
                 "conversation_id": res.conversation_id,
                 "event_count": len(res.events),
+                "chained_job_id": chained_job_id,
             }
 
         def _update_shot_summary(pdir: Path, shot_id: str, updates: dict[str, Any]) -> None:

@@ -5,14 +5,19 @@ import {
   Download,
   Film,
   ListChecks,
+  MessageSquare,
   Plug,
   RefreshCw,
+  Send,
   Sparkles,
+  Square,
+  Terminal,
 } from "lucide-react";
 import ModelView from "./components/ModelView";
 import NleView from "./components/NleView";
 import type {
   AnnotationPacket,
+  ChatMessage,
   ExportItem,
   JobRecord,
   PluginDiscoveryResponse,
@@ -22,9 +27,11 @@ import type {
 } from "./contracts";
 
 type ViewMode = "model" | "nle";
+type DockTab = "chat" | "queue" | "plugins";
 
 export default function App() {
   const [viewMode, setViewMode] = useState<ViewMode>("nle");
+  const [dockTab, setDockTab] = useState<DockTab>("queue");
   const [activeTier, setActiveTier] = useState<string>("blocking");
   const [tiers, setTiers] = useState<Record<string, RenderTierConfig>>({});
   const [plugins, setPlugins] = useState<PluginDiscoveryResponse>({ plugins: [], errors: [] });
@@ -33,6 +40,12 @@ export default function App() {
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [annotations, setAnnotations] = useState<AnnotationPacket[]>([]);
   const [exportsList, setExportsList] = useState<ExportItem[]>([]);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatAuthorPlugin, setChatAuthorPlugin] = useState(false);
+  const [chatPlugins, setChatPlugins] = useState<string[]>([]);
+  const [expandedLogJobId, setExpandedLogJobId] = useState<string | null>(null);
+  const [jobLogText, setJobLogText] = useState<string>("");
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [assetCacheBust, setAssetCacheBust] = useState<Record<string, string>>({});
   const [shotCacheBust, setShotCacheBust] = useState<Record<string, string>>({});
@@ -64,12 +77,17 @@ export default function App() {
 
   const loadProjectExtras = async (projectId: string) => {
     try {
-      const [aRes, eRes] = await Promise.all([
+      const [aRes, eRes, cRes] = await Promise.all([
         fetch(`/api/projects/${projectId}/annotations`),
         fetch(`/api/projects/${projectId}/exports`),
+        fetch(`/api/projects/${projectId}/chat`),
       ]);
       if (aRes.ok) setAnnotations((await aRes.json()) as AnnotationPacket[]);
       if (eRes.ok) setExportsList((await eRes.json()) as ExportItem[]);
+      if (cRes.ok) {
+        const body = (await cRes.json()) as { messages?: ChatMessage[] };
+        setChatMessages(body.messages ?? []);
+      }
     } catch {
       // Non-fatal
     }
@@ -84,6 +102,7 @@ export default function App() {
       setJobs([]);
       setAnnotations([]);
       setExportsList([]);
+      setChatMessages([]);
       setWsConnected(false);
       return;
     }
@@ -136,6 +155,16 @@ export default function App() {
       } else if (msg.type === "export_ready") {
         setNotice(`MP4 Export ready: ${msg.export_path}`);
         void loadProjectExtras(msg.project_id);
+      } else if (msg.type === "annotation_created") {
+        setAnnotations((prev) =>
+          prev.some((a) => a.annotation_id === msg.annotation.annotation_id)
+            ? prev
+            : [...prev, msg.annotation],
+        );
+      } else if (msg.type === "chat_message") {
+        setChatMessages((prev) =>
+          prev.some((m) => m.id === msg.message.id) ? prev : [...prev, msg.message],
+        );
       }
     };
 
@@ -212,6 +241,46 @@ export default function App() {
       return;
     }
     setNotice(`Queued MP4 export (${tier}).`);
+  };
+
+  const handleCancelJob = async (jobId: string) => {
+    if (!activeProjectId) return;
+    await fetch(`/api/projects/${activeProjectId}/jobs/${jobId}/cancel`, { method: "POST" });
+  };
+
+  const handleToggleJobLog = async (jobId: string) => {
+    if (!activeProjectId) return;
+    if (expandedLogJobId === jobId) {
+      setExpandedLogJobId(null);
+      return;
+    }
+    setExpandedLogJobId(jobId);
+    setJobLogText("Loading log...");
+    const res = await fetch(`/api/projects/${activeProjectId}/jobs/${jobId}/log`);
+    if (res.ok) {
+      const body = (await res.json()) as { log: string };
+      setJobLogText(body.log || "(empty log)");
+    } else {
+      setJobLogText("(failed to load log)");
+    }
+  };
+
+  const handleSendChat = async () => {
+    if (!activeProjectId || !chatInput.trim()) return;
+    const text = chatInput.trim();
+    setChatInput("");
+    const res = await fetch(`/api/projects/${activeProjectId}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: text,
+        selected_plugins: chatPlugins.map((id) => ({ plugin_id: id })),
+        author_plugin_request: chatAuthorPlugin,
+      }),
+    });
+    if (!res.ok) {
+      setError(`Chat failed: ${await res.text()}`);
+    }
   };
 
   return (
@@ -327,78 +396,241 @@ export default function App() {
                 project={activeProject}
                 activeTier={activeTier}
                 annotations={annotations}
+                plugins={plugins.plugins}
                 jobs={jobs}
                 shotCacheBust={shotCacheBust}
                 onRenderShot={handleRenderShot}
                 onRenderAll={handleRenderAll}
                 onExportMp4={handleExportMp4}
+                onNotify={(m) => {
+                  setError(null);
+                  setNotice(m);
+                }}
               />
             )}
           </div>
 
-          {/* Persistent Right Dock */}
-          <aside className="flex w-72 shrink-0 flex-col gap-4 overflow-auto border-l border-zinc-800 bg-zinc-900/60 p-3">
-            <div>
-              <div className="mb-1.5 flex items-center justify-between text-xs font-semibold">
-                <span className="flex items-center gap-1.5">
-                  <ListChecks className="h-3.5 w-3.5 text-amber-400" />
-                  Queue
-                </span>
-                <span className={`rounded px-1.5 py-0.5 text-[10px] ${wsConnected ? "bg-emerald-950 text-emerald-300" : "bg-zinc-800 text-zinc-400"}`}>
-                  {wsConnected ? "Live" : "Offline"}
-                </span>
-              </div>
-              <div className="space-y-1.5">
-                {jobs.slice(-8).reverse().map((j) => (
-                  <div key={j.id} className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px]">
-                    <div className="flex justify-between">
-                      <span className="font-mono text-zinc-200">{j.kind}</span>
-                      <span className="text-amber-300">{j.status}</span>
-                    </div>
-                    <div className="truncate font-mono text-[10px] text-zinc-500">{j.target_key}</div>
-                    <div className="mt-1 h-1 w-full overflow-hidden rounded bg-zinc-800">
-                      <div className="h-full bg-amber-500 transition-all" style={{ width: `${Math.round(j.progress * 100)}%` }} />
-                    </div>
-                  </div>
-                ))}
-                {jobs.length === 0 && <p className="text-[11px] text-zinc-500">Queue is idle.</p>}
-              </div>
+          {/* Right Dock: Chat | Queue | Plugins */}
+          <aside className="flex w-80 shrink-0 flex-col border-l border-zinc-800 bg-zinc-900/60">
+            <div className="grid shrink-0 grid-cols-3 border-b border-zinc-800 text-xs">
+              {(
+                [
+                  ["chat", "Chat", MessageSquare],
+                  ["queue", "Queue", ListChecks],
+                  ["plugins", "Plugins", Plug],
+                ] as [DockTab, string, typeof MessageSquare][]
+              ).map(([id, label, Icon]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setDockTab(id)}
+                  className={`flex items-center justify-center gap-1 py-2 font-medium transition ${
+                    dockTab === id
+                      ? "border-b-2 border-amber-400 bg-zinc-900 text-amber-300"
+                      : "text-zinc-400 hover:text-zinc-100"
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {label}
+                </button>
+              ))}
             </div>
 
-            <div>
-              <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold">
-                <Download className="h-3.5 w-3.5 text-emerald-400" />
-                Exports ({exportsList.length})
-              </div>
-              <div className="space-y-1.5">
-                {exportsList.map((ex) => (
-                  <a
-                    key={ex.filename}
-                    href={`/api/projects/${activeProject.project_id}/files/${ex.rel_path}`}
-                    download={ex.filename}
-                    className="block rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px] hover:border-emerald-600"
-                  >
-                    <div className="truncate font-mono text-emerald-300">{ex.filename}</div>
-                    <div className="text-[10px] text-zinc-500">{(ex.size_bytes / 1024).toFixed(0)} KB</div>
-                  </a>
-                ))}
-                {exportsList.length === 0 && <p className="text-[11px] text-zinc-500">No MP4 exports yet.</p>}
-              </div>
-            </div>
-
-            <div>
-              <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold">
-                <Plug className="h-3.5 w-3.5 text-amber-400" />
-                Kit Plugins ({plugins.plugins.length})
-              </div>
-              <div className="space-y-1.5">
-                {plugins.plugins.map((pl) => (
-                  <div key={pl.id} className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px]">
-                    <div className="font-medium text-zinc-200">{pl.name}</div>
-                    <div className="font-mono text-[10px] text-zinc-500">{pl.engine} · v{pl.version}</div>
+            <div className="min-h-0 flex-1 overflow-auto p-3">
+              {dockTab === "chat" && (
+                <div className="flex h-full flex-col gap-2">
+                  <div className="min-h-0 flex-1 space-y-2 overflow-auto">
+                    {chatMessages.map((m) => (
+                      <div
+                        key={m.id}
+                        className={`rounded border px-2.5 py-2 text-xs whitespace-pre-wrap ${
+                          m.role === "user"
+                            ? "border-amber-500/30 bg-amber-500/10 text-zinc-100"
+                            : "border-zinc-800 bg-zinc-950 text-zinc-300"
+                        }`}
+                      >
+                        <div className="mb-0.5 font-mono text-[9px] uppercase text-zinc-500">
+                          {m.role}
+                        </div>
+                        {m.text}
+                      </div>
+                    ))}
+                    {chatMessages.length === 0 && (
+                      <p className="text-[11px] text-zinc-500">
+                        Direct the agent across shots or ask it to homebrew a new Blender plugin in cgi-studio-kit.
+                      </p>
+                    )}
                   </div>
-                ))}
-              </div>
+
+                  <div className="shrink-0 space-y-2 border-t border-zinc-800 pt-2">
+                    <div className="flex flex-wrap gap-1">
+                      {plugins.plugins.map((pl) => {
+                        const on = chatPlugins.includes(pl.id);
+                        return (
+                          <button
+                            key={pl.id}
+                            type="button"
+                            onClick={() =>
+                              setChatPlugins((prev) =>
+                                on ? prev.filter((x) => x !== pl.id) : [...prev, pl.id],
+                              )
+                            }
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                              on ? "border-amber-500 bg-amber-500/20 text-amber-200" : "border-zinc-700 text-zinc-400"
+                            }`}
+                          >
+                            {pl.id}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <label className="flex items-center gap-1.5 text-[11px] text-zinc-400">
+                      <input
+                        type="checkbox"
+                        checked={chatAuthorPlugin}
+                        onChange={(e) => setChatAuthorPlugin(e.target.checked)}
+                      />
+                      Author / Revise Plugin in cgi-studio-kit
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={chatInput}
+                        onChange={(e) => setChatInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            void handleSendChat();
+                          }
+                        }}
+                        placeholder="Ask director agent..."
+                        className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void handleSendChat()}
+                        className="rounded bg-amber-500 p-1.5 text-zinc-950 hover:bg-amber-400"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {dockTab === "queue" && (
+                <div className="space-y-4">
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-xs font-semibold">
+                      <span>Jobs</span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] ${
+                          wsConnected ? "bg-emerald-950 text-emerald-300" : "bg-zinc-800 text-zinc-400"
+                        }`}
+                      >
+                        {wsConnected ? "WS Live" : "Offline"}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {jobs.slice(-12).reverse().map((j) => (
+                        <div key={j.id} className="rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px]">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="truncate font-mono text-zinc-200">{j.kind}</span>
+                            <span className="text-[10px] text-amber-300">{j.status}</span>
+                          </div>
+                          <div className="truncate font-mono text-[10px] text-zinc-500">{j.target_key}</div>
+                          <div className="mt-1 h-1 w-full overflow-hidden rounded bg-zinc-800">
+                            <div
+                              className="h-full bg-amber-500 transition-all"
+                              style={{ width: `${Math.round(j.progress * 100)}%` }}
+                            />
+                          </div>
+                          <div className="mt-1 flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleJobLog(j.id)}
+                              className="flex items-center gap-1 rounded border border-zinc-700 px-1.5 py-0.5 text-[9px] text-zinc-300 hover:bg-zinc-800"
+                            >
+                              <Terminal className="h-2.5 w-2.5" /> Log
+                            </button>
+                            {(j.status === "queued" || j.status === "running") && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCancelJob(j.id)}
+                                className="flex items-center gap-1 rounded border border-red-800 px-1.5 py-0.5 text-[9px] text-red-300 hover:bg-red-950"
+                              >
+                                <Square className="h-2.5 w-2.5" /> Cancel
+                              </button>
+                            )}
+                          </div>
+                          {expandedLogJobId === j.id && (
+                            <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-black p-2 font-mono text-[9px] text-zinc-300">
+                              {jobLogText}
+                            </pre>
+                          )}
+                        </div>
+                      ))}
+                      {jobs.length === 0 && <p className="text-[11px] text-zinc-500">Queue is idle.</p>}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold">
+                      <Download className="h-3.5 w-3.5 text-emerald-400" />
+                      Exports ({exportsList.length})
+                    </div>
+                    <div className="space-y-1.5">
+                      {exportsList.map((ex) => (
+                        <a
+                          key={ex.filename}
+                          href={`/api/projects/${activeProject.project_id}/files/${ex.rel_path}`}
+                          download={ex.filename}
+                          className="block rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-[11px] hover:border-emerald-600"
+                        >
+                          <div className="truncate font-mono text-emerald-300">{ex.filename}</div>
+                          <div className="text-[10px] text-zinc-500">{(ex.size_bytes / 1024).toFixed(0)} KB</div>
+                        </a>
+                      ))}
+                      {exportsList.length === 0 && <p className="text-[11px] text-zinc-500">No MP4 exports yet.</p>}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {dockTab === "plugins" && (
+                <div className="space-y-2">
+                  {plugins.plugins.map((pl) => (
+                    <div key={pl.id} className="rounded border border-zinc-800 bg-zinc-950 p-2.5 text-[11px]">
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-zinc-100">{pl.name}</span>
+                        <span className="font-mono text-[9px] text-zinc-400">
+                          {pl.engine} · v{pl.version}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[10px] text-zinc-400">{pl.description}</p>
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {pl.operations.map((op) => (
+                          <span key={op.id} className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300">
+                            {op.id}
+                          </span>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChatPlugins([pl.id]);
+                          setChatAuthorPlugin(true);
+                          setChatInput(`Revise plugin '${pl.id}': `);
+                          setDockTab("chat");
+                        }}
+                        className="mt-2 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200 hover:bg-amber-500/20"
+                      >
+                        Revise in Chat
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </aside>
         </div>

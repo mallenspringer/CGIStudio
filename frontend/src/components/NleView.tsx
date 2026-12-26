@@ -1,28 +1,50 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowRight,
+  Circle,
   Download,
   Film,
   Pause,
+  PenLine,
+  Pencil,
   Play,
   RefreshCw,
+  Send,
   SkipBack,
   SkipForward,
+  Square,
   StepBack,
   StepForward,
+  Trash2,
+  Undo2,
   Volume2,
+  X,
 } from "lucide-react";
-import type { AnnotationPacket, JobRecord, ProjectSpec, ShotSummary } from "../contracts";
+import type {
+  AnnotationPacket,
+  DrawnStroke,
+  JobRecord,
+  PluginManifest,
+  ProjectSpec,
+  SelectedPluginRef,
+  ShotSummary,
+  StrokeTool,
+} from "../contracts";
 
 interface NleViewProps {
   project: ProjectSpec;
   activeTier: string;
   annotations: AnnotationPacket[];
+  plugins: PluginManifest[];
   jobs: JobRecord[];
   shotCacheBust: Record<string, string>;
   onRenderShot: (shotId: string, tier: string) => Promise<void>;
   onRenderAll: (tier: string) => Promise<void>;
   onExportMp4: (tier: string) => Promise<void>;
+  onNotify: (msg: string) => void;
 }
+
+const STROKE_COLORS = ["#ef4444", "#f59e0b", "#06b6d4", "#f8fafc"];
 
 function formatTimecode(sec: number, fps: number): string {
   const clamped = Math.max(0, sec);
@@ -35,15 +57,81 @@ function formatTimecode(sec: number, fps: number): string {
   return `${pad(mm)}:${pad(ss)}:${pad(ff)}`;
 }
 
+function drawStrokes(
+  canvas: HTMLCanvasElement | null,
+  list: DrawnStroke[],
+  active: DrawnStroke | null = null,
+) {
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const all = active ? [...list, active] : list;
+  for (const s of all) {
+    if (s.points.length === 0) continue;
+    ctx.strokeStyle = s.color;
+    ctx.fillStyle = s.color;
+    ctx.lineWidth = s.width;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    if (s.tool === "pen") {
+      ctx.beginPath();
+      ctx.moveTo(s.points[0][0] * w, s.points[0][1] * h);
+      for (let i = 1; i < s.points.length; i++) {
+        ctx.lineTo(s.points[i][0] * w, s.points[i][1] * h);
+      }
+      ctx.stroke();
+    } else if (s.tool === "arrow") {
+      const x0 = s.points[0][0] * w;
+      const y0 = s.points[0][1] * h;
+      const last = s.points[s.points.length - 1];
+      const x1 = last[0] * w;
+      const y1 = last[1] * h;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
+      const angle = Math.atan2(y1 - y0, x1 - x0);
+      const head = Math.max(12, s.width * 4);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x1 - head * Math.cos(angle - Math.PI / 6), y1 - head * Math.sin(angle - Math.PI / 6));
+      ctx.lineTo(x1 - head * Math.cos(angle + Math.PI / 6), y1 - head * Math.sin(angle + Math.PI / 6));
+      ctx.closePath();
+      ctx.fill();
+    } else if (s.tool === "box") {
+      const x0 = s.points[0][0] * w;
+      const y0 = s.points[0][1] * h;
+      const last = s.points[s.points.length - 1];
+      ctx.strokeRect(x0, y0, last[0] * w - x0, last[1] * h - y0);
+    } else if (s.tool === "circle") {
+      const x0 = s.points[0][0] * w;
+      const y0 = s.points[0][1] * h;
+      const last = s.points[s.points.length - 1];
+      const cx = (x0 + last[0] * w) / 2;
+      const cy = (y0 + last[1] * h) / 2;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, Math.abs(last[0] * w - x0) / 2, Math.abs(last[1] * h - y0) / 2, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+}
+
 export default function NleView({
   project,
   activeTier,
   annotations,
+  plugins,
   jobs,
   shotCacheBust,
   onRenderShot,
   onRenderAll,
   onExportMp4,
+  onNotify,
 }: NleViewProps) {
   const orderedShots = useMemo(
     () => [...project.shots].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)),
@@ -65,10 +153,23 @@ export default function NleView({
   const [playing, setPlaying] = useState(false);
   const [displayGlobalSec, setDisplayGlobalSec] = useState(0);
 
+  // Annotation overlay state
+  const [annotating, setAnnotating] = useState(false);
+  const [viewingAnnotation, setViewingAnnotation] = useState<AnnotationPacket | null>(null);
+  const [tool, setTool] = useState<StrokeTool>("arrow");
+  const [color, setColor] = useState("#ef4444");
+  const [strokes, setStrokes] = useState<DrawnStroke[]>([]);
+  const [instruction, setInstruction] = useState("");
+  const [selectedPluginIds, setSelectedPluginIds] = useState<string[]>([]);
+  const [authorPlugin, setAuthorPlugin] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const playheadRef = useRef<HTMLDivElement | null>(null);
   const globalSecRef = useRef(0);
   const autoAdvanceRef = useRef(false);
+  const activeStrokeRef = useRef<DrawnStroke | null>(null);
 
   const selectedShot: ShotSummary | null =
     orderedShots.find((s) => s.id === selectedShotId) ?? orderedShots[0] ?? null;
@@ -104,7 +205,38 @@ export default function NleView({
     return m;
   }, [jobs]);
 
-  // 60 FPS DOM playhead update (never spams React state)
+  // Keep overlay canvas pixel dimensions synced with rendered video box
+  const syncCanvasSize = useCallback(() => {
+    const video = videoRef.current;
+    const canvas = canvasRef.current;
+    if (!video || !canvas) return;
+    const rect = video.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      canvas.width = Math.round(rect.width);
+      canvas.height = Math.round(rect.height);
+      drawStrokes(
+        canvas,
+        viewingAnnotation ? viewingAnnotation.drawn_strokes_json : strokes,
+        activeStrokeRef.current,
+      );
+    }
+  }, [strokes, viewingAnnotation]);
+
+  useEffect(() => {
+    syncCanvasSize();
+    window.addEventListener("resize", syncCanvasSize);
+    return () => window.removeEventListener("resize", syncCanvasSize);
+  }, [syncCanvasSize]);
+
+  useEffect(() => {
+    drawStrokes(
+      canvasRef.current,
+      viewingAnnotation ? viewingAnnotation.drawn_strokes_json : strokes,
+      null,
+    );
+  }, [strokes, annotating, viewingAnnotation]);
+
+  // 60 FPS DOM playhead update
   useEffect(() => {
     let rafId = 0;
     let lastUiSync = 0;
@@ -117,7 +249,7 @@ export default function NleView({
           globalSecRef.current = gSec;
           if (playheadRef.current) {
             const pct = Math.max(0, Math.min(100, (gSec / shotOffsets.totalSec) * 100));
-            playheadRef.current.style.left = `${pct}%`;
+            playheadRef.current.style.left = `calc(76px + (100% - 76px) * ${pct / 100})`;
           }
           if (now - lastUiSync > 90) {
             lastUiSync = now;
@@ -135,6 +267,8 @@ export default function NleView({
     const video = videoRef.current;
     if (!video || !videoSrc) return;
     if (video.paused) {
+      setAnnotating(false);
+      setViewingAnnotation(null);
       void video.play();
       setPlaying(true);
     } else {
@@ -143,12 +277,24 @@ export default function NleView({
     }
   }, [videoSrc]);
 
+  const enterAnnotateMode = useCallback(() => {
+    const next = !annotating;
+    setViewingAnnotation(null);
+    if (next && videoRef.current && !videoRef.current.paused) {
+      videoRef.current.pause();
+      setPlaying(false);
+    }
+    setAnnotating(next);
+    requestAnimationFrame(syncCanvasSize);
+  }, [annotating, syncCanvasSize]);
+
   const stepFrames = useCallback(
     (delta: number) => {
       const video = videoRef.current;
       if (!video) return;
       video.pause();
       setPlaying(false);
+      setViewingAnnotation(null);
       const next = Math.max(0, Math.min(video.duration || 999, video.currentTime + delta / project.fps));
       video.currentTime = next;
     },
@@ -160,6 +306,7 @@ export default function NleView({
       if (!selectedShot) return;
       const idx = orderedShots.findIndex((s) => s.id === selectedShot.id);
       const nextIdx = Math.max(0, Math.min(orderedShots.length - 1, idx + dir));
+      setViewingAnnotation(null);
       setSelectedShotId(orderedShots[nextIdx].id);
       autoAdvanceRef.current = playing;
     },
@@ -187,7 +334,6 @@ export default function NleView({
     [orderedShots, shotOffsets],
   );
 
-  // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
@@ -225,6 +371,7 @@ export default function NleView({
   };
 
   const handleVideoLoaded = () => {
+    syncCanvasSize();
     const video = videoRef.current;
     if (!video) return;
     if (autoAdvanceRef.current) {
@@ -234,26 +381,111 @@ export default function NleView({
     }
   };
 
+  const toNormPoint = (e: React.PointerEvent<HTMLCanvasElement>): [number, number] => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return [
+      Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+      Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))),
+    ];
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!annotating) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    activeStrokeRef.current = { tool, color, width: 3.5, points: [toNormPoint(e)] };
+    drawStrokes(canvasRef.current, strokes, activeStrokeRef.current);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!annotating || !activeStrokeRef.current) return;
+    const p = toNormPoint(e);
+    const cur = activeStrokeRef.current;
+    if (cur.tool === "pen") cur.points.push(p);
+    else cur.points = [cur.points[0], p];
+    drawStrokes(canvasRef.current, strokes, cur);
+  };
+
+  const handlePointerUp = () => {
+    if (!activeStrokeRef.current) return;
+    const finished = activeStrokeRef.current;
+    activeStrokeRef.current = null;
+    setStrokes((prev) => [...prev, finished]);
+  };
+
   const currentShotMeta = selectedShot ? shotOffsets.map.get(selectedShot.id) : null;
+  const localSec = videoRef.current?.currentTime ?? 0;
   const localFrame = currentShotMeta
     ? Math.max(0, Math.floor((displayGlobalSec - currentShotMeta.startSec) * project.fps + 0.0001))
     : 0;
 
+  const handleQueueAnnotation = async () => {
+    if (!selectedShot) return;
+    setSubmitting(true);
+    try {
+      const selectedPlugins: SelectedPluginRef[] = selectedPluginIds.map((id) => ({ plugin_id: id }));
+      const frameInShot = Math.max(
+        0,
+        Math.min(selectedShot.duration_frames - 1, Math.round(localSec * project.fps)),
+      );
+      const timecodeInShot = frameInShot / project.fps;
+      const globalTc = (currentShotMeta?.startSec ?? 0) + timecodeInShot;
+
+      const res = await fetch(`/api/projects/${project.project_id}/annotations`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          scene_id: selectedShot.scene_id,
+          shot_id: selectedShot.id,
+          frame_in_shot: frameInShot,
+          timecode_in_shot_sec: timecodeInShot,
+          global_timecode_sec: globalTc,
+          instruction_text: instruction.trim(),
+          drawn_strokes_json: strokes,
+          selected_plugins: selectedPlugins,
+          author_plugin_request: authorPlugin,
+          requested_render_tier: activeTier,
+          auto_render: true,
+        }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      setStrokes([]);
+      setInstruction("");
+      setAuthorPlugin(false);
+      setAnnotating(false);
+      onNotify(`Queued annotation on ${selectedShot.id} (frame ${frameInShot}). Keep scrubbing!`);
+    } catch (err) {
+      onNotify(`Annotation failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-zinc-950">
-      {/* Main Video Stage */}
+      {/* Main Video Stage + Overlay */}
       <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black p-4">
         {videoSrc ? (
-          <video
-            key={videoSrc}
-            ref={videoRef}
-            src={videoSrc}
-            onEnded={handleVideoEnded}
-            onLoadedData={handleVideoLoaded}
-            onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            className="max-h-full max-w-full rounded border border-zinc-800 shadow-2xl"
-          />
+          <div className="relative inline-flex max-h-full max-w-full items-center justify-center">
+            <video
+              key={videoSrc}
+              ref={videoRef}
+              src={videoSrc}
+              onEnded={handleVideoEnded}
+              onLoadedData={handleVideoLoaded}
+              onPlay={() => setPlaying(true)}
+              onPause={() => setPlaying(false)}
+              className="max-h-full max-w-full rounded border border-zinc-800 shadow-2xl"
+            />
+            <canvas
+              ref={canvasRef}
+              className={`absolute inset-0 h-full w-full ${
+                annotating ? "pointer-events-auto cursor-crosshair" : "pointer-events-none"
+              }`}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+            />
+          </div>
         ) : (
           <div className="flex flex-col items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-900/70 px-6 py-5 text-center text-xs text-zinc-300">
             <Film className="h-8 w-8 text-amber-400" />
@@ -281,6 +513,135 @@ export default function NleView({
         {selectedShot && (
           <div className="pointer-events-none absolute left-4 top-3 rounded bg-zinc-950/80 px-2.5 py-1 font-mono text-[11px] text-zinc-200">
             {selectedShot.name} · Fr {localFrame}/{selectedShot.duration_frames}
+          </div>
+        )}
+
+        {/* Saved Pin Banner */}
+        {viewingAnnotation && !annotating && (
+          <div className="absolute inset-x-4 top-3 mx-auto flex max-w-xl items-center justify-between gap-3 rounded border border-red-500/60 bg-zinc-950/90 px-3 py-2 text-xs text-zinc-100 shadow-xl">
+            <div className="min-w-0">
+              <div className="font-mono text-[10px] text-red-300">
+                {viewingAnnotation.shot_id} · Fr {viewingAnnotation.frame_in_shot}
+              </div>
+              <div className="truncate">{viewingAnnotation.instruction_text || "(drawn markup only)"}</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setViewingAnnotation(null)}
+              className="rounded border border-zinc-700 p-1 hover:bg-zinc-800"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Annotation Composer Drawer */}
+        {annotating && selectedShot && (
+          <div className="absolute inset-x-4 bottom-3 z-30 rounded-lg border border-zinc-700 bg-zinc-900/95 p-3 shadow-2xl backdrop-blur">
+            <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+              {(
+                [
+                  ["pen", Pencil],
+                  ["arrow", ArrowRight],
+                  ["box", Square],
+                  ["circle", Circle],
+                ] as [StrokeTool, typeof Pencil][]
+              ).map(([id, Icon]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTool(id)}
+                  className={`flex items-center gap-1 rounded border px-2 py-1 capitalize ${
+                    tool === id ? "border-amber-500 bg-amber-500/20 text-amber-200" : "border-zinc-700 text-zinc-300"
+                  }`}
+                >
+                  <Icon className="h-3 w-3" /> {id}
+                </button>
+              ))}
+              <div className="flex items-center gap-1 pl-1">
+                {STROKE_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    onClick={() => setColor(c)}
+                    className={`h-4 w-4 rounded-full border ${color === c ? "scale-110 border-white" : "border-zinc-700"}`}
+                    style={{ backgroundColor: c }}
+                  />
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setStrokes((s) => s.slice(0, -1))}
+                className="ml-auto rounded border border-zinc-700 p-1 text-zinc-300 hover:bg-zinc-800"
+                title="Undo stroke"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setStrokes([])}
+                className="rounded border border-zinc-700 p-1 text-zinc-300 hover:bg-zinc-800"
+                title="Clear strokes"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={instruction}
+                onChange={(e) => setInstruction(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleQueueAnnotation();
+                  }
+                }}
+                placeholder="Direct the agent (lens, lighting, blocking, motion, AgX grade)..."
+                className="flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100"
+              />
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void handleQueueAnnotation()}
+                className="flex items-center gap-1.5 rounded bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                Queue Note
+              </button>
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-zinc-500">Plugins:</span>
+              {plugins.map((pl) => {
+                const active = selectedPluginIds.includes(pl.id);
+                return (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    onClick={() =>
+                      setSelectedPluginIds((prev) =>
+                        active ? prev.filter((x) => x !== pl.id) : [...prev, pl.id],
+                      )
+                    }
+                    className={`rounded border px-2 py-0.5 font-mono text-[10px] ${
+                      active ? "border-amber-500 bg-amber-500/20 text-amber-200" : "border-zinc-700 text-zinc-400"
+                    }`}
+                  >
+                    {pl.id}
+                  </button>
+                );
+              })}
+              <label className="ml-auto flex items-center gap-1.5 text-zinc-400">
+                <input
+                  type="checkbox"
+                  checked={authorPlugin}
+                  onChange={(e) => setAuthorPlugin(e.target.checked)}
+                />
+                Also author/revise plugin
+              </label>
+            </div>
           </div>
         )}
       </div>
@@ -312,6 +673,18 @@ export default function NleView({
         </div>
 
         <div className="flex items-center gap-2">
+          {selectedShot && videoSrc && (
+            <button
+              type="button"
+              onClick={enterAnnotateMode}
+              className={`flex items-center gap-1 rounded px-2.5 py-1 font-medium ${
+                annotating ? "bg-red-500 text-white" : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
+              }`}
+            >
+              <PenLine className="h-3 w-3" />
+              {annotating ? "Cancel Annotate" : "Annotate Frame"}
+            </button>
+          )}
           {selectedShot && (
             <button
               type="button"
@@ -340,14 +713,13 @@ export default function NleView({
         </div>
       </div>
 
-      {/* Multi-Row Timeline (Scenes / Shots / Video / Notes / Audio) */}
+      {/* Multi-Row Timeline */}
       <div className="shrink-0 overflow-x-auto bg-zinc-950 p-3">
         <div className="relative min-w-[680px] select-none">
-          {/* Playhead line across all 5 tracks */}
           <div
             ref={playheadRef}
             className="pointer-events-none absolute bottom-0 top-0 z-20 w-[2px] bg-amber-400"
-            style={{ left: "calc(76px + 0%)" }}
+            style={{ left: "76px" }}
           />
 
           <div
@@ -357,6 +729,7 @@ export default function NleView({
               const x = e.clientX - rect.left - 76;
               const trackW = Math.max(1, rect.width - 76);
               if (x >= 0) {
+                setViewingAnnotation(null);
                 seekGlobalTime((x / trackW) * shotOffsets.totalSec);
               }
             }}
@@ -401,6 +774,7 @@ export default function NleView({
                       type="button"
                       onClick={(ev) => {
                         ev.stopPropagation();
+                        setViewingAnnotation(null);
                         setSelectedShotId(shot.id);
                       }}
                       style={{ width: `${pct}%` }}
@@ -421,7 +795,7 @@ export default function NleView({
               </div>
             </div>
 
-            {/* Row 3: VIDEO (Thumbnails) */}
+            {/* Row 3: VIDEO */}
             <div className="flex h-12 items-center gap-2">
               <span className="w-[68px] shrink-0 font-mono text-[10px] font-semibold tracking-wider text-zinc-400">
                 VIDEO
@@ -460,7 +834,7 @@ export default function NleView({
               </div>
             </div>
 
-            {/* Row 4: ANNOTATIONS */}
+            {/* Row 4: NOTES */}
             <div className="flex h-7 items-center gap-2">
               <span className="w-[68px] shrink-0 font-mono text-[10px] font-semibold tracking-wider text-zinc-400">
                 NOTES
@@ -476,17 +850,19 @@ export default function NleView({
                         type="button"
                         onClick={(ev) => {
                           ev.stopPropagation();
+                          setAnnotating(false);
+                          setViewingAnnotation(ann);
                           seekGlobalTime(ann.global_timecode_sec);
                         }}
                         title={ann.instruction_text || ann.annotation_id}
                         style={{ left: `${pct}%` }}
-                        className="absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white bg-red-500 shadow"
+                        className="absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white bg-red-500 shadow hover:scale-125"
                       />
                     );
                   })}
                 {annotations.filter((a) => a.target_kind === "shot").length === 0 && (
                   <span className="flex h-full items-center px-2 font-mono text-[9px] text-zinc-600">
-                    No shot annotations yet (pause/draw overlay coming in M4)
+                    Click &ldquo;Annotate Frame&rdquo; to draw &amp; queue director notes
                   </span>
                 )}
               </div>

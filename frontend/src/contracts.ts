@@ -271,6 +271,14 @@ export interface ExportItem {
   modified_utc: string;
 }
 
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  job_id?: string | null;
+  created_at_utc: string;
+}
+
 export type WsJobEvent =
   | { type: "snapshot"; project_id: string; jobs: JobRecord[] }
   | { type: "job_enqueued"; project_id: string; job: JobRecord }
@@ -301,4 +309,15 @@ export type WsJobEvent =
       project_id: string;
       export_path: string;
       probe: Record<string, unknown>;
+    }
+  | {
+      type: "annotation_created";
+      project_id: string;
+      annotation: AnnotationPacket;
+    }
+  | {
+      type: "chat_message";
+      project_id: string;
+      message: ChatMessage;
+      conversation_id?: string | null;
     };

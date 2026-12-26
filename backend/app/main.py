@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +31,11 @@ from .contracts import (
     ShotSpec,
     ShotSummary,
 )
-from .services.annotation_service import save_asset_snapshot_annotation
+from .services.annotation_service import (
+    build_director_annotation_prompt,
+    save_asset_snapshot_annotation,
+    save_shot_annotation,
+)
 from .services.crow_saloon_seeder import seed_crow_in_the_saloon
 from .services.job_runner import EventHub, JobHandler, JobManager
 from .services.plugin_discovery import PluginDiscoveryResult, PluginDiscoveryService
@@ -62,6 +69,28 @@ class AssetSnapshotAnnotationRequest(BaseModel):
     instruction_text: str = ""
     snapshot_data_url: str
     drawn_strokes_json: list[DrawnStroke] = Field(default_factory=list)
+    selected_plugins: list[SelectedPluginRef] = Field(default_factory=list)
+    author_plugin_request: bool = False
+
+
+class ShotAnnotationRequest(BaseModel):
+    scene_id: str | None = None
+    shot_id: str
+    frame_in_shot: int = Field(default=0, ge=0)
+    timecode_in_shot_sec: float = Field(default=0.0, ge=0.0)
+    global_timecode_sec: float = Field(default=0.0, ge=0.0)
+    instruction_text: str = ""
+    drawn_strokes_json: list[DrawnStroke] = Field(default_factory=list)
+    selected_plugins: list[SelectedPluginRef] = Field(default_factory=list)
+    author_plugin_request: bool = False
+    requested_render_tier: str = "blocking"
+    snapshot_data_url: str | None = None
+    auto_render: bool = True
+    max_frames: int | None = None
+
+
+class DirectorChatRequest(BaseModel):
+    message: str
     selected_plugins: list[SelectedPluginRef] = Field(default_factory=list)
     author_plugin_request: bool = False
 
@@ -349,6 +378,151 @@ def create_app(
                 continue
         packets.sort(key=lambda a: a.created_at_utc)
         return packets
+
+    @app.post("/api/projects/{project_id}/annotations", status_code=202)
+    def create_shot_annotation(project_id: str, req: ShotAnnotationRequest) -> dict[str, Any]:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        shot = next((s for s in project.shots if s.id == req.shot_id), None)
+        if shot is None:
+            raise HTTPException(status_code=404, detail=f"Shot '{req.shot_id}' not found.")
+
+        pdir = project_store.project_dir(project_id)
+        try:
+            packet = save_shot_annotation(
+                project_dir=pdir,
+                project_id=project_id,
+                scene_id=req.scene_id or shot.scene_id,
+                shot_id=req.shot_id,
+                frame_in_shot=req.frame_in_shot,
+                timecode_in_shot_sec=req.timecode_in_shot_sec,
+                global_timecode_sec=req.global_timecode_sec,
+                instruction_text=req.instruction_text,
+                strokes=req.drawn_strokes_json,
+                selected_plugins=req.selected_plugins,
+                author_plugin_request=req.author_plugin_request,
+                requested_render_tier=req.requested_render_tier,
+                fps=project.fps,
+                ffmpeg_exe=cfg.paths.ffmpeg_exe,
+                snapshot_data_url=req.snapshot_data_url,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        event_hub.publish(
+            project_id,
+            {"type": "annotation_created", "project_id": project_id, "annotation": packet.model_dump()},
+        )
+        prompt = build_director_annotation_prompt(
+            packet=packet,
+            project_dir=pdir,
+            kit_root=resolved_kit_root,
+            plugins=plugin_service.discover().plugins,
+        )
+        runner = job_manager.get_runner(project_id)
+        job = runner.enqueue(
+            kind="agent_annotate",
+            target_key=f"shot:{req.shot_id}",
+            payload={
+                "annotation_id": packet.annotation_id,
+                "shot_id": req.shot_id,
+                "requested_render_tier": req.requested_render_tier,
+                "auto_render": req.auto_render,
+                "max_frames": req.max_frames,
+                "prompt": prompt,
+            },
+            priority=40,
+        )
+        return {"annotation": packet.model_dump(), "job": job.model_dump()}
+
+    # --- Director Chat (M4) ---
+
+    def _read_chat_file(pdir: Path) -> dict[str, Any]:
+        chat_file = pdir / "chat_history.json"
+        if not chat_file.exists():
+            return {"conversation_id": None, "messages": []}
+        try:
+            return json.loads(chat_file.read_text(encoding="utf-8"))
+        except Exception:
+            return {"conversation_id": None, "messages": []}
+
+    @app.get("/api/projects/{project_id}/chat")
+    def get_director_chat(project_id: str) -> dict[str, Any]:
+        try:
+            pdir = project_store.project_dir(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not (pdir / "project.json").exists():
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+        return _read_chat_file(pdir)
+
+    @app.post("/api/projects/{project_id}/chat", status_code=202)
+    def post_director_chat(project_id: str, req: DirectorChatRequest) -> dict[str, Any]:
+        try:
+            pdir = project_store.project_dir(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not (pdir / "project.json").exists():
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+        text = req.message.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Message cannot be empty.")
+
+        data = _read_chat_file(pdir)
+        user_msg = {
+            "id": f"msg_{uuid.uuid4().hex[:10]}",
+            "role": "user",
+            "text": text,
+            "job_id": None,
+            "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        messages = list(data.get("messages", []))
+        messages.append(user_msg)
+        data["messages"] = messages
+        chat_file = pdir / "chat_history.json"
+        tmp = chat_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(chat_file)
+
+        event_hub.publish(
+            project_id,
+            {
+                "type": "chat_message",
+                "project_id": project_id,
+                "message": user_msg,
+                "conversation_id": data.get("conversation_id"),
+            },
+        )
+
+        plugin_hint = ", ".join(p.plugin_id for p in req.selected_plugins) or "none"
+        skill_prefix = (
+            "Follow `cgi-author-plugin` skill to author or revise a reusable plugin in "
+            f"{resolved_kit_root / 'blender_addons'} and smoke-test it headlessly."
+            if req.author_plugin_request
+            else "Act as the CGIStudio director assistant using `cgi-studio-kit` references."
+        )
+        prompt = (
+            f"{skill_prefix}\n\n"
+            f"Project: {project_id}\n"
+            f"Selected plugins: {plugin_hint}\n\n"
+            f"Director message:\n{text}"
+        )
+        runner = job_manager.get_runner(project_id)
+        job_kind: JobKind = "agent_author_plugin" if req.author_plugin_request else "agent_chat"
+        job = runner.enqueue(
+            kind=job_kind,
+            target_key="chat:director",
+            payload={
+                "prompt": prompt,
+                "conversation_id": data.get("conversation_id"),
+            },
+            priority=55,
+        )
+        return {"message": user_msg, "job": job.model_dump()}
 
     @app.post("/api/projects/seed/crow-in-the-saloon", response_model=ProjectSpec)
     def seed_crow_saloon() -> ProjectSpec:
