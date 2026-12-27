@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Box,
   Clapperboard,
@@ -64,6 +64,7 @@ export default function App() {
   const [assetCacheBust, setAssetCacheBust] = useState<Record<string, string>>({});
   const [shotCacheBust, setShotCacheBust] = useState<Record<string, string>>({});
   const [audioAnalyses, setAudioAnalyses] = useState<Record<string, AudioAnalysis>>({});
+  const fetchedAnalysisKeysRef = useRef<Set<string>>(new Set());
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatusResponse | null>(null);
   const [gradingPresets, setGradingPresets] = useState<GradingPreset[]>([]);
   const [projectPresets, setProjectPresets] = useState<ProjectPreset[]>([]);
@@ -332,21 +333,29 @@ export default function App() {
 
   useEffect(() => {
     if (!activeProject) {
-      setAudioAnalyses({});
+      fetchedAnalysisKeysRef.current.clear();
+      setAudioAnalyses((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       return;
     }
     for (const track of activeProject.audio_tracks) {
       if (!track.analysis_path) continue;
-      if (audioAnalyses[track.id]) continue;
+      const key = `${activeProject.project_id}:${track.id}:${track.analysis_path}`;
+      if (fetchedAnalysisKeysRef.current.has(key)) continue;
+      fetchedAnalysisKeysRef.current.add(key);
       void fetch(`/api/projects/${activeProject.project_id}/audio/${track.id}/analysis`)
         .then(async (res) => {
-          if (!res.ok) return;
+          if (!res.ok) {
+            fetchedAnalysisKeysRef.current.delete(key);
+            return;
+          }
           const data = (await res.json()) as AudioAnalysis;
           setAudioAnalyses((prev) => ({ ...prev, [track.id]: data }));
         })
-        .catch(() => {});
+        .catch(() => {
+          fetchedAnalysisKeysRef.current.delete(key);
+        });
     }
-  }, [activeProject, audioAnalyses]);
+  }, [activeProjectId, activeProject?.audio_tracks]);
 
   const handleUploadAudio = async (file: File, channel: AudioChannel = "main") => {
     if (!activeProjectId) return;
