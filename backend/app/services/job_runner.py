@@ -444,6 +444,30 @@ class ProjectJobRunner:
                     "content_hash": cur_shot_before.content_hash,
                 }
 
+            # Bug #4 fix: never reuse stale PNG frames when input_hash changed or force_rerender is set.
+            frames_dir = pdir / "shots" / shot_id / "frames" / tier_name
+            frames_dir.mkdir(parents=True, exist_ok=True)
+            hash_marker = frames_dir / "_render_input_hash.txt"
+            marker_matches = (
+                input_hash is not None
+                and hash_marker.exists()
+                and hash_marker.read_text(encoding="utf-8").strip() == input_hash
+            )
+            if force_rerender or not marker_matches:
+                for old_png in frames_dir.glob("frame_*.png"):
+                    old_png.unlink(missing_ok=True)
+                if input_hash is not None:
+                    hash_marker.write_text(input_hash, encoding="utf-8")
+                effective_resume = False
+            else:
+                # Only pass --resume if the project's shot common script supports it
+                common_py = pdir / "shots" / "_saloon_shot_common.py"
+                supports_resume = (
+                    not common_py.exists()
+                    or "--resume" in common_py.read_text(encoding="utf-8", errors="ignore")
+                )
+                effective_resume = resume and supports_resume
+
             _update_shot_summary(pdir, shot_id, {"status": "rendering"})
 
             if backend_name == "godot":
@@ -468,7 +492,7 @@ class ProjectJobRunner:
                 cancel_event,
                 tier_name=tier_name,
                 max_frames=max_frames,
-                resume=resume and not force_rerender,
+                resume=effective_resume,
             )
             if cancel_event.is_set():
                 _update_shot_summary(pdir, shot_id, {"status": "dirty"})
@@ -541,6 +565,7 @@ class ProjectJobRunner:
 
             ordered_shots = sorted(proj.shots, key=lambda s: (s.order, s.id))
             clips: list[Path] = []
+            shot_trims: list[tuple[int, int]] = []
             for s in ordered_shots:
                 rel = s.proxy_paths.get(tier_name) or s.proxy_paths.get(s.active_proxy_tier)
                 if not rel:
@@ -549,10 +574,27 @@ class ProjectJobRunner:
                 if not clip_path.exists():
                     raise RuntimeError(f"Rendered clip missing on disk for shot '{s.id}': {clip_path}")
                 clips.append(clip_path)
+                shot_trims.append((int(s.trim_in_frames or 0), int(s.trim_out_frames or 0)))
+
+            shot_index_by_id = {s.id: i for i, s in enumerate(ordered_shots)}
+            transition_tuples: list[tuple[int, str, float]] = []
+            for tr in proj.transitions:
+                i_from = shot_index_by_id.get(tr.from_shot_id)
+                i_to = shot_index_by_id.get(tr.to_shot_id)
+                if i_from is not None and i_to == i_from + 1:
+                    transition_tuples.append(
+                        (i_from, tr.kind, tr.duration_frames / float(max(1, proj.fps)))
+                    )
 
             progress_cb(0.25, f"Assembling {len(clips)} shot(s) at {tier.width}x{tier.height}...")
-            active_audio: list[tuple[Path, float, float]] = [
-                (pdir / t.wav_path, t.offset_sec, t.volume)
+            active_audio: list[tuple[Path, float, float, float, float]] = [
+                (
+                    pdir / t.wav_path,
+                    t.offset_sec,
+                    t.volume,
+                    float(t.trim_in_sec or 0.0),
+                    float(t.trim_out_sec or 0.0),
+                )
                 for t in proj.audio_tracks
                 if not t.muted and (pdir / t.wav_path).exists()
             ]
@@ -566,7 +608,10 @@ class ProjectJobRunner:
                 height=tier.height,
                 fps=proj.fps,
                 ffmpeg_exe=self.config.paths.ffmpeg_exe,
+                ffprobe_exe=self.config.paths.ffprobe_exe,
                 audio_tracks=active_audio or None,
+                shot_trims=shot_trims,
+                transitions=transition_tuples or None,
             )
             probe = probe_video(out_mp4, self.config.paths.ffprobe_exe)
             rel_export = f"exports/{out_name}"
@@ -615,6 +660,7 @@ class ProjectJobRunner:
                 glb_hash = f"sha256:{digest}"
 
             project_json = pdir / "project.json"
+            dirty_shots: list[Any] = []
             if project_json.exists():
                 proj = ProjectSpec.model_validate_json(project_json.read_text(encoding="utf-8"))
                 updated_assets = []
@@ -632,6 +678,25 @@ class ProjectJobRunner:
                     else:
                         updated_assets.append(existing)
                 proj.assets = updated_assets
+
+                # Automatically mark shots referencing this rebuilt asset as dirty
+                new_shots = []
+                for s in proj.shots:
+                    spec_file = pdir / "shots" / s.id / "shot.json"
+                    refs: list[str] = []
+                    if spec_file.exists():
+                        try:
+                            refs = ShotSpec.model_validate_json(spec_file.read_text(encoding="utf-8")).asset_refs
+                        except Exception:
+                            refs = []
+                    if asset.id in refs:
+                        updated_s = s.model_copy(update={"dirty": True, "status": "dirty"})
+                        new_shots.append(updated_s)
+                        dirty_shots.append(updated_s)
+                    else:
+                        new_shots.append(s)
+                proj.shots = new_shots
+
                 tmp = project_json.with_suffix(".json.tmp")
                 tmp.write_text(proj.model_dump_json(indent=2), encoding="utf-8")
                 tmp.replace(project_json)
@@ -646,6 +711,11 @@ class ProjectJobRunner:
                     "content_hash": glb_hash,
                 },
             )
+            for ds in dirty_shots:
+                self.event_hub.publish(
+                    self.project_id,
+                    {"type": "shot_updated", "project_id": self.project_id, "shot": ds.model_dump()},
+                )
             return {
                 "asset_id": asset.id,
                 "blend_path": str(res.blend_path) if res.blend_path else None,

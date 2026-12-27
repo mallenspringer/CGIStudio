@@ -80,6 +80,9 @@ class ProjectStore:
         title: str,
         fps: int = 24,
         default_backend: RenderBackendName = "blender",
+        concept_prompt: str = "",
+        preset_id: str | None = None,
+        audio_channels_expanded: bool = False,
     ) -> ProjectSpec:
         pdir = self.project_dir(project_id)
         if (pdir / "project.json").exists():
@@ -93,6 +96,9 @@ class ProjectStore:
             title=title.strip() or project_id,
             fps=fps,
             default_backend=default_backend,
+            concept_prompt=concept_prompt,
+            preset_id=preset_id,
+            audio_channels_expanded=audio_channels_expanded,
         )
         self.save_project(spec)
         JobQueueStore(pdir / "studio.db")

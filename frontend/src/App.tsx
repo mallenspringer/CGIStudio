@@ -4,9 +4,11 @@ import {
   Clapperboard,
   Download,
   Film,
+  FolderInput,
   ListChecks,
   MessageSquare,
   Plug,
+  Plus,
   RefreshCw,
   Send,
   Sparkles,
@@ -14,10 +16,12 @@ import {
   Terminal,
 } from "lucide-react";
 import ModelView from "./components/ModelView";
+import NewProjectModal from "./components/NewProjectModal";
 import NleView from "./components/NleView";
 import type {
   AnnotationPacket,
   AudioAnalysis,
+  AudioChannel,
   AudioTrackRef,
   ChatMessage,
   ExportItem,
@@ -25,8 +29,10 @@ import type {
   JobRecord,
   PluginDiscoveryResponse,
   PluginSmokeTestResult,
+  ProjectPreset,
   ProjectSpec,
   RenderTierConfig,
+  TransitionKind,
   VoiceStatusResponse,
   WsJobEvent,
 } from "./contracts";
@@ -60,6 +66,8 @@ export default function App() {
   const [audioAnalyses, setAudioAnalyses] = useState<Record<string, AudioAnalysis>>({});
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatusResponse | null>(null);
   const [gradingPresets, setGradingPresets] = useState<GradingPreset[]>([]);
+  const [projectPresets, setProjectPresets] = useState<ProjectPreset[]>([]);
+  const [projectModalTab, setProjectModalTab] = useState<"new" | "import" | null>(null);
   const [jobEtas, setJobEtas] = useState<Record<string, number>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -69,12 +77,13 @@ export default function App() {
   const loadStatus = async () => {
     setError(null);
     try {
-      const [tRes, pRes, prRes, vRes, gRes] = await Promise.all([
+      const [tRes, pRes, prRes, vRes, gRes, ppRes] = await Promise.all([
         fetch("/api/config/tiers"),
         fetch("/api/plugins"),
         fetch("/api/projects"),
         fetch("/api/voice/status"),
         fetch("/api/grading/presets"),
+        fetch("/api/projects/presets"),
       ]);
       if (!tRes.ok || !pRes.ok || !prRes.ok) {
         throw new Error(`Daemon returned HTTP ${tRes.status}/${pRes.status}/${prRes.status}`);
@@ -86,6 +95,7 @@ export default function App() {
       setActiveProjectId((prev) => prev ?? projectList[0]?.project_id ?? null);
       if (vRes.ok) setVoiceStatus((await vRes.json()) as VoiceStatusResponse);
       if (gRes.ok) setGradingPresets((await gRes.json()) as GradingPreset[]);
+      if (ppRes.ok) setProjectPresets((await ppRes.json()) as ProjectPreset[]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Backend daemon unreachable.");
     }
@@ -224,6 +234,10 @@ export default function App() {
           delete next[msg.track_id];
           return next;
         });
+      } else if (msg.type === "project_updated") {
+        setProjects((prev) =>
+          prev.map((p) => (p.project_id === msg.project_id ? msg.project : p)),
+        );
       }
     };
 
@@ -302,20 +316,6 @@ export default function App() {
     setNotice(`Applied grading preset '${presetId}' to ${shotId}. Re-render to preview.`);
   };
 
-  const handleChangeShotBackend = async (shotId: string, backend: "blender" | "godot") => {
-    if (!activeProjectId) return;
-    const res = await fetch(`/api/projects/${activeProjectId}/shots/${shotId}/backend`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ backend }),
-    });
-    if (!res.ok) {
-      setError(`Backend switch failed: ${await res.text()}`);
-      return;
-    }
-    setNotice(`Shot ${shotId} set to '${backend}' backend. Re-render to preview.`);
-  };
-
   const handleExportMp4 = async (tier: string) => {
     if (!activeProjectId) return;
     const res = await fetch(`/api/projects/${activeProjectId}/export`, {
@@ -348,10 +348,11 @@ export default function App() {
     }
   }, [activeProject, audioAnalyses]);
 
-  const handleUploadAudio = async (file: File) => {
+  const handleUploadAudio = async (file: File, channel: AudioChannel = "main") => {
     if (!activeProjectId) return;
     const form = new FormData();
     form.append("file", file);
+    form.append("channel", channel);
     const res = await fetch(`/api/projects/${activeProjectId}/audio/upload`, {
       method: "POST",
       body: form,
@@ -362,6 +363,135 @@ export default function App() {
     }
     const body = (await res.json()) as { track: AudioTrackRef };
     setNotice(`Imported '${body.track.name}' — analyzing BPM & waveform...`);
+  };
+
+  const handleUpdateAudioTrack = async (
+    trackId: string,
+    patch: Partial<Pick<AudioTrackRef, "offset_sec" | "trim_in_sec" | "trim_out_sec" | "channel" | "muted" | "volume">>,
+  ) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/audio/${trackId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) setError(`Audio update failed: ${await res.text()}`);
+  };
+
+  const handleCutAudioTrack = async (trackId: string, atSec: number) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/audio/${trackId}/cut`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ at_sec: atSec }),
+    });
+    if (!res.ok) setError(`Audio cut failed: ${await res.text()}`);
+  };
+
+  const handleToggleAudioChannelsExpanded = async (expanded: boolean) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ audio_channels_expanded: expanded }),
+    });
+    if (!res.ok) setError(`Settings update failed: ${await res.text()}`);
+  };
+
+  const handleChangeProjectFps = async (fps: number) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/settings`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fps }),
+    });
+    if (!res.ok) setError(`FPS update failed: ${await res.text()}`);
+    else setNotice(`Project FPS updated to ${fps}.`);
+  };
+
+  const handleImportAsset = async (file: File) => {
+    if (!activeProjectId) return;
+    setNotice(`Importing '${file.name}' via Blender 5.2...`);
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(`/api/projects/${activeProjectId}/assets/import`, {
+      method: "POST",
+      body: form,
+    });
+    if (!res.ok) {
+      setError(`Asset import failed: ${await res.text()}`);
+      return;
+    }
+    setNotice(`Imported '${file.name}' into project.`);
+  };
+
+  const handleCutShot = async (shotId: string, atFrame: number) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/shots/${shotId}/cut`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ at_frame: atFrame }),
+    });
+    if (!res.ok) setError(`Shot cut failed: ${await res.text()}`);
+  };
+
+  const handleEditShot = async (
+    shotId: string,
+    patch: { trim_in_frames?: number; trim_out_frames?: number },
+  ) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/shots/${shotId}/edit`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) setError(`Shot edit failed: ${await res.text()}`);
+  };
+
+  const handleReorderShots = async (shotIds: string[]) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/shots/reorder`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shot_ids: shotIds }),
+    });
+    if (!res.ok) setError(`Shot reorder failed: ${await res.text()}`);
+  };
+
+  const handleDeleteShot = async (shotId: string) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/shots/${shotId}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) setError(`Delete shot failed: ${await res.text()}`);
+  };
+
+  const handleUpsertTransition = async (
+    fromShotId: string,
+    toShotId: string,
+    kind: TransitionKind,
+    durationFrames: number,
+  ) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/transitions`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from_shot_id: fromShotId,
+        to_shot_id: toShotId,
+        kind,
+        duration_frames: durationFrames,
+      }),
+    });
+    if (!res.ok) setError(`Transition update failed: ${await res.text()}`);
+  };
+
+  const handleDeleteTransition = async (transitionId: string) => {
+    if (!activeProjectId) return;
+    const res = await fetch(`/api/projects/${activeProjectId}/transitions/${transitionId}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) setError(`Transition delete failed: ${await res.text()}`);
   };
 
   const handleGenerateDemoBeat = async () => {
@@ -509,6 +639,22 @@ export default function App() {
           )}
           <button
             type="button"
+            onClick={() => setProjectModalTab("new")}
+            className="flex items-center gap-1 rounded bg-amber-500 px-2 py-1 text-xs font-semibold text-zinc-950 hover:bg-amber-400"
+          >
+            <Plus className="h-3 w-3" />
+            New Project
+          </button>
+          <button
+            type="button"
+            onClick={() => setProjectModalTab("import")}
+            className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 text-xs font-medium text-zinc-100 hover:bg-zinc-700"
+          >
+            <FolderInput className="h-3 w-3 text-cyan-400" />
+            Import
+          </button>
+          <button
+            type="button"
             onClick={() => void handleSeedCrowSaloon()}
             className="flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/20"
           >
@@ -541,6 +687,21 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-2">
+          {activeProject && (
+            <select
+              aria-label="Project FPS"
+              value={activeProject.fps}
+              onChange={(e) => void handleChangeProjectFps(Number(e.target.value))}
+              className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-xs text-zinc-100"
+              title="Change project FPS on the fly"
+            >
+              {[12, 24, 30, 60].map((fpsOpt) => (
+                <option key={fpsOpt} value={fpsOpt}>
+                  {fpsOpt} fps
+                </option>
+              ))}
+            </select>
+          )}
           <select
             aria-label="Render Tier"
             value={activeTier}
@@ -590,6 +751,7 @@ export default function App() {
                 plugins={plugins.plugins}
                 assetCacheBust={assetCacheBust}
                 onBuildAsset={handleBuildAsset}
+                onImportAsset={handleImportAsset}
                 onNotify={(m) => {
                   setError(null);
                   setNotice(m);
@@ -609,12 +771,20 @@ export default function App() {
                 onRenderShot={handleRenderShot}
                 onRenderAll={handleRenderAll}
                 onApplyGradingPreset={handleApplyGradingPreset}
-                onChangeShotBackend={handleChangeShotBackend}
                 onExportMp4={handleExportMp4}
                 onUploadAudio={handleUploadAudio}
                 onGenerateDemoBeat={handleGenerateDemoBeat}
                 onToggleAudioMute={handleToggleAudioMute}
+                onUpdateAudioTrack={handleUpdateAudioTrack}
+                onCutAudioTrack={handleCutAudioTrack}
                 onDeleteAudioTrack={handleDeleteAudioTrack}
+                onToggleAudioChannelsExpanded={handleToggleAudioChannelsExpanded}
+                onCutShot={handleCutShot}
+                onEditShot={handleEditShot}
+                onReorderShots={handleReorderShots}
+                onDeleteShot={handleDeleteShot}
+                onUpsertTransition={handleUpsertTransition}
+                onDeleteTransition={handleDeleteTransition}
                 onNotify={(m) => {
                   setError(null);
                   setNotice(m);
@@ -986,6 +1156,24 @@ export default function App() {
             </button>
           </div>
         </main>
+      )}
+
+      {projectModalTab && (
+        <NewProjectModal
+          presets={projectPresets}
+          initialTab={projectModalTab}
+          onClose={() => setProjectModalTab(null)}
+          onCreated={(created) => {
+            setProjects((prev) => {
+              const rest = prev.filter((p) => p.project_id !== created.project_id);
+              return [...rest, created].sort((a, b) => a.project_id.localeCompare(b.project_id));
+            });
+            setActiveProjectId(created.project_id);
+            setError(null);
+            setNotice(`Loaded project '${created.title}' (${created.fps} fps).`);
+          }}
+          onError={(msg) => setError(msg)}
+        />
       )}
     </div>
   );

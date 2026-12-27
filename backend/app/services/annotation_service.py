@@ -14,7 +14,13 @@ from typing import Any
 
 from PIL import Image, ImageDraw
 
-from ..contracts import AnnotationPacket, DrawnStroke, PluginManifest, SelectedPluginRef
+from ..contracts import (
+    AnnotationPacket,
+    DrawnStroke,
+    PluginManifest,
+    ProjectSpec,
+    SelectedPluginRef,
+)
 
 
 def _utc_now_iso() -> str:
@@ -250,6 +256,7 @@ def build_director_annotation_prompt(
     project_dir: Path,
     kit_root: Path,
     plugins: list[PluginManifest],
+    project: ProjectSpec | None = None,
 ) -> str:
     """Build a focused prompt instructing agy CLI to execute a queued director annotation."""
     plugin_map = {p.id: p for p in plugins}
@@ -281,18 +288,41 @@ def build_director_annotation_prompt(
             f"- Asset script: {asset_dir / f'build_{packet.asset_id}.py'}\n"
         )
 
-    skill_note = "Follow the `cgi-direct` skill."
+    skill_note = (
+        "Follow the `cgi-direct` and `cgi-route-engine` skills. "
+        f"Consult the living workflow doc at {kit_root / 'reference' / 'engines' / 'blender-vs-godot-workflow.md'} "
+        "to decide automatically from context whether this note belongs in Blender, Godot, both (hybrid), "
+        "or the CGIStudio NLE/editorial layer (cuts, trims, transitions in project.json)."
+    )
     if packet.author_plugin_request:
         skill_note += (
             " The director also requested authoring or revising a reusable plugin: "
             "follow `cgi-author-plugin` first inside "
-            f"{kit_root / 'blender_addons'} and smoke-test it headlessly before wiring it."
+            f"{kit_root / 'blender_addons'} (or `godot_plugins`) and smoke-test it headlessly before wiring it."
         )
 
     plugins_block = "\n".join(plugin_lines) if plugin_lines else "- (none explicitly selected)"
     packet_file = project_dir / "annotations" / packet.annotation_id / "packet.json"
     annotated_img = project_dir / (packet.annotated_frame_path or "")
     clean_img = project_dir / (packet.clean_frame_path or "")
+
+    editorial_block = ""
+    if project is not None and packet.target_kind == "shot" and packet.shot_id:
+        ordered = sorted(project.shots, key=lambda s: (s.order, s.id))
+        idx = next((i for i, s in enumerate(ordered) if s.id == packet.shot_id), -1)
+        prev_id = ordered[idx - 1].id if idx > 0 else None
+        next_id = ordered[idx + 1].id if 0 <= idx < len(ordered) - 1 else None
+        adj_trans = [
+            f"{t.id}: {t.from_shot_id} -> {t.to_shot_id} ({t.kind}, {t.duration_frames}f)"
+            for t in project.transitions
+            if t.from_shot_id == packet.shot_id or t.to_shot_id == packet.shot_id
+        ]
+        editorial_block = (
+            "Timeline & Transition Context (no transition selection required — infer from director note):\n"
+            f"- Project JSON: {project_dir / 'project.json'} (fps={project.fps})\n"
+            f"- Adjacent shots: prev={prev_id or 'none'} | next={next_id or 'none'}\n"
+            f"- Nearby transitions: {'; '.join(adj_trans) if adj_trans else 'none'}\n\n"
+        )
 
     voice_block = ""
     if packet.voice_transcript and packet.voice_transcript.strip():
@@ -322,6 +352,7 @@ def build_director_annotation_prompt(
         f"- Annotated frame (drawn strokes): {annotated_img}\n"
         f"- Clean reference frame: {clean_img}\n\n"
         f"Selected CGI Studio Kit plugins:\n{plugins_block}\n\n"
+        f"{editorial_block}"
         f"{voice_block}"
         f"{audio_block}"
         f"Director instruction:\n{packet.instruction_text or '(see drawn strokes in annotated frame)'}\n\n"

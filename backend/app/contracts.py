@@ -8,6 +8,9 @@ from pydantic import BaseModel, Field, field_validator
 
 
 AssetKind = Literal["set", "character", "prop", "material"]
+AssetSourceKind = Literal["procedural", "imported"]
+AudioChannel = Literal["main", "foley", "dialog", "music", "narration"]
+TransitionKind = Literal["crossfade", "fade_black", "dip_white", "wipe_left", "wipe_right"]
 ShotStatus = Literal["pending", "ready", "dirty", "agent_editing", "rendering", "failed"]
 RenderBackendName = Literal["blender", "godot"]
 StrokeTool = Literal["pen", "arrow", "box", "circle"]
@@ -46,6 +49,7 @@ class AssetSpec(BaseModel):
     blend_path: str | None = None
     glb_path: str | None = None
     rigged: bool = False
+    source_kind: AssetSourceKind = "procedural"
     content_hash: str | None = None
 
 
@@ -73,6 +77,8 @@ class ShotSummary(BaseModel):
     thumbnails: dict[str, list[str]] = Field(default_factory=dict)
     content_hash: str | None = None
     render_input_hashes: dict[str, str] = Field(default_factory=dict)
+    trim_in_frames: int = Field(default=0, ge=0)
+    trim_out_frames: int = Field(default=0, ge=0)
 
 
 class AudioTrackRef(BaseModel):
@@ -85,6 +91,18 @@ class AudioTrackRef(BaseModel):
     offset_sec: float = 0.0
     volume: float = Field(default=1.0, ge=0.0, le=2.0)
     muted: bool = False
+    channel: AudioChannel = "main"
+    trim_in_sec: float = Field(default=0.0, ge=0.0)
+    trim_out_sec: float = Field(default=0.0, ge=0.0)
+
+
+class TransitionSpec(BaseModel):
+    id: str
+    from_shot_id: str
+    to_shot_id: str
+    kind: TransitionKind = "crossfade"
+    duration_frames: int = Field(default=12, ge=1, le=240)
+    scene_boundary: bool = False
 
 
 class ProjectSpec(BaseModel):
@@ -94,10 +112,14 @@ class ProjectSpec(BaseModel):
     fps: int = Field(default=24, gt=0)
     default_backend: RenderBackendName = "blender"
     active_preview_tier: str = "blocking"
+    concept_prompt: str = ""
+    preset_id: str | None = None
+    audio_channels_expanded: bool = False
     assets: list[AssetSpec] = Field(default_factory=list)
     scenes: list[SceneSpec] = Field(default_factory=list)
     shots: list[ShotSummary] = Field(default_factory=list)
     audio_tracks: list[AudioTrackRef] = Field(default_factory=list)
+    transitions: list[TransitionSpec] = Field(default_factory=list)
 
 
 class CameraSpec(BaseModel):

@@ -19,7 +19,10 @@ from pydantic import BaseModel, Field
 from .config import RenderTierConfig, StudioConfig, default_repo_root, load_studio_config
 from .contracts import (
     AnnotationPacket,
+    AssetKind,
+    AssetSpec,
     AudioAnalysis,
+    AudioChannel,
     AudioTrackRef,
     DrawnStroke,
     JobKind,
@@ -32,6 +35,8 @@ from .contracts import (
     SelectedPluginRef,
     ShotSpec,
     ShotSummary,
+    TransitionKind,
+    TransitionSpec,
 )
 from .services.annotation_service import (
     build_director_annotation_prompt,
@@ -158,11 +163,93 @@ class ShotAnnotationRequest(BaseModel):
     voice_rel_path: str | None = None
 
 
+PROJECT_PRESETS: list[dict[str, Any]] = [
+    {
+        "id": "cinematic_24",
+        "label": "Cinematic Film (24 fps)",
+        "description": "Classic theatrical cadence with AgX filmic look and blocking-first iteration.",
+        "fps": 24,
+        "default_backend": "blender",
+        "active_preview_tier": "blocking",
+    },
+    {
+        "id": "animation_30",
+        "label": "Smooth Animation / Web (30 fps)",
+        "description": "Crisp 30 fps pacing ideal for YouTube, social cuts, and fluid character motion.",
+        "fps": 30,
+        "default_backend": "blender",
+        "active_preview_tier": "blocking",
+    },
+    {
+        "id": "realtime_60",
+        "label": "High-Frame-Rate / Game Style (60 fps)",
+        "description": "Ultra-smooth 60 fps staging geared toward Godot 4.7 Forward+ or action beats.",
+        "fps": 60,
+        "default_backend": "godot",
+        "active_preview_tier": "blocking",
+    },
+    {
+        "id": "stopmotion_12",
+        "label": "Stylized / Stop-Motion Feel (12 fps)",
+        "description": "Hand-crafted 12 fps stepped animation cadence—fast to render on 6 GB VRAM.",
+        "fps": 12,
+        "default_backend": "blender",
+        "active_preview_tier": "blocking",
+    },
+]
+
+
 class UpdateAudioTrackRequest(BaseModel):
     name: str | None = None
     offset_sec: float | None = None
     volume: float | None = Field(default=None, ge=0.0, le=2.0)
     muted: bool | None = None
+    channel: AudioChannel | None = None
+    trim_in_sec: float | None = Field(default=None, ge=0.0)
+    trim_out_sec: float | None = Field(default=None, ge=0.0)
+
+
+class CutAudioRequest(BaseModel):
+    at_sec: float = Field(gt=0.0)
+
+
+class CutShotRequest(BaseModel):
+    at_frame: int = Field(gt=0)
+
+
+class EditShotRequest(BaseModel):
+    trim_in_frames: int | None = Field(default=None, ge=0)
+    trim_out_frames: int | None = Field(default=None, ge=0)
+    order: int | None = Field(default=None, ge=0)
+    scene_id: str | None = None
+    name: str | None = None
+
+
+class ReorderShotsRequest(BaseModel):
+    shot_ids: list[str]
+
+
+class UpsertTransitionRequest(BaseModel):
+    id: str | None = None
+    from_shot_id: str
+    to_shot_id: str
+    kind: TransitionKind = "crossfade"
+    duration_frames: int = Field(default=12, ge=1, le=240)
+
+
+class UpdateProjectSettingsRequest(BaseModel):
+    title: str | None = None
+    fps: int | None = Field(default=None, gt=0)
+    concept_prompt: str | None = None
+    preset_id: str | None = None
+    active_preview_tier: str | None = None
+    audio_channels_expanded: bool | None = None
+
+
+class ImportFolderRequest(BaseModel):
+    folder_path: str
+    title: str | None = None
+    fps: int = Field(default=24, gt=0)
 
 
 class DirectorChatRequest(BaseModel):
@@ -179,10 +266,15 @@ class AuthorPluginRequest(BaseModel):
 
 
 class CreateProjectRequest(BaseModel):
-    project_id: str
+    project_id: str | None = None
     title: str
     fps: int = Field(default=24, gt=0)
     default_backend: RenderBackendName = "blender"
+    concept_prompt: str = ""
+    preset_id: str | None = None
+    audio_channels_expanded: bool = False
+    scaffold_starter: bool = False
+    start_agent_planning: bool = False
 
 
 class UpsertShotRequest(BaseModel):
@@ -376,23 +468,295 @@ def create_app(
 
     # --- Projects, Scenes & Shots ---
 
+    def _slugify_id(raw: str, prefix: str = "item") -> str:
+        import re as _re
+
+        slug = _re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+        if not slug:
+            slug = f"{prefix}-{uuid.uuid4().hex[:6]}"
+        return slug[:48].rstrip("-")
+
+    def _convert_imported_model(
+        in_file: Path,
+        out_blend: Path,
+        out_glb: Path,
+    ) -> dict[str, Any]:
+        import subprocess as _sp
+
+        converter = default_repo_root() / "backend" / "scripts" / "convert_imported_asset.py"
+        cmd = [
+            cfg.paths.blender_exe,
+            "--background",
+            "--python-exit-code",
+            "1",
+            "--python",
+            str(converter),
+            "--",
+            "--in-file",
+            str(in_file),
+            "--out-blend",
+            str(out_blend),
+            "--out-glb",
+            str(out_glb),
+        ]
+        proc = _sp.run(cmd, shell=False, capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Blender import/convert failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[-400:]}"
+            )
+        rigged = "rigged=true" in proc.stdout
+        return {"rigged": rigged, "stdout": proc.stdout}
+
+    def _write_imported_asset_builder(asset_dir: Path, asset_id: str) -> str:
+        rel = f"assets/{asset_id}/build_{asset_id}.py"
+        script_path = asset_dir / f"build_{asset_id}.py"
+        code = (
+            '"""Re-exports the imported human-created .blend asset to .glb without overwriting geometry."""\n'
+            "import argparse, sys\nfrom pathlib import Path\nimport bpy\n\n"
+            "argv = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []\n"
+            "p = argparse.ArgumentParser()\n"
+            "p.add_argument('--out-blend', required=True)\n"
+            "p.add_argument('--out-glb', required=True)\n"
+            "p.add_argument('--kit', required=False)\n"
+            "args = p.parse_args(argv)\n"
+            "blend_path = Path(args.out_blend).resolve()\n"
+            "glb_path = Path(args.out_glb).resolve()\n"
+            "bpy.ops.wm.open_mainfile(filepath=str(blend_path))\n"
+            "bpy.ops.export_scene.gltf(filepath=str(glb_path), export_format='GLB', export_skins=True, export_yup=True)\n"
+            f"print('ASSET_BUILD_OK asset={asset_id} source=imported')\n"
+        )
+        script_path.write_text(code, encoding="utf-8")
+        return rel
+
+    def _publish_project_updated(project_id: str, project: ProjectSpec) -> None:
+        event_hub.publish(
+            project_id,
+            {"type": "project_updated", "project_id": project_id, "project": project.model_dump()},
+        )
+
     @app.get("/api/projects", response_model=list[ProjectSpec])
     def list_projects() -> list[ProjectSpec]:
         return project_store.list_projects()
 
+    @app.get("/api/projects/presets")
+    def get_project_presets() -> list[dict[str, Any]]:
+        return PROJECT_PRESETS
+
     @app.post("/api/projects", response_model=ProjectSpec, status_code=201)
     def create_project(req: CreateProjectRequest) -> ProjectSpec:
+        preset = next((p for p in PROJECT_PRESETS if p["id"] == req.preset_id), None) if req.preset_id else None
+        pid = (req.project_id or "").strip() or _slugify_id(req.title, "project")
+        eff_fps = req.fps or (int(preset["fps"]) if preset else 24)
+        eff_backend = req.default_backend or (preset["default_backend"] if preset else "blender")
         try:
-            return project_store.create_project(
-                project_id=req.project_id,
+            proj = project_store.create_project(
+                project_id=pid,
                 title=req.title,
-                fps=req.fps,
-                default_backend=req.default_backend,
+                fps=eff_fps,
+                default_backend=eff_backend,
+                concept_prompt=req.concept_prompt,
+                preset_id=req.preset_id,
+                audio_channels_expanded=req.audio_channels_expanded,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileExistsError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        if req.scaffold_starter:
+            scene = SceneSpec(id="scene_01", name="Scene 01", order=1, color="#d97706", shot_ids=["shot_01"])
+            proj = project_store.upsert_scene(pid, scene)
+            starter_frames = eff_fps * 3
+            shot = ShotSummary(
+                id="shot_01",
+                scene_id="scene_01",
+                name="01 — Opening Shot",
+                order=1,
+                duration_frames=starter_frames,
+                backend=eff_backend,
+                script_path="shots/shot_01/render_shot_01.py",
+                spec_path="shots/shot_01/shot.json",
+            )
+            spec = ShotSpec(
+                shot_id="shot_01",
+                scene_id="scene_01",
+                description=req.concept_prompt.strip() or "Opening shot",
+                duration_frames=starter_frames,
+                fps=eff_fps,
+            )
+            proj = project_store.upsert_shot(pid, shot, spec)
+            pdir = project_store.project_dir(pid)
+            render_py = pdir / "shots" / "shot_01" / "render_shot_01.py"
+            if not render_py.exists():
+                render_py.write_text(
+                    "import argparse, json, sys\nfrom pathlib import Path\nimport bpy\n"
+                    "argv = sys.argv[sys.argv.index('--') + 1:] if '--' in sys.argv else []\n"
+                    "p = argparse.ArgumentParser()\n"
+                    "p.add_argument('--shot'); p.add_argument('--tier-config', required=True)\n"
+                    "p.add_argument('--frames-dir', required=True); p.add_argument('--kit')\n"
+                    "p.add_argument('--max-frames', type=int, default=None); p.add_argument('--resume', action='store_true')\n"
+                    "args = p.parse_args(argv)\n"
+                    "tier = json.loads(Path(args.tier_config).read_text())\n"
+                    "bpy.ops.wm.read_factory_settings(use_empty=True)\n"
+                    "bpy.ops.mesh.primitive_cube_add(location=(0,0,0))\n"
+                    "cam = bpy.data.objects.new('Cam', bpy.data.cameras.new('Cam'))\n"
+                    "bpy.context.scene.collection.objects.link(cam); cam.location=(4,-4,3); bpy.context.scene.camera=cam\n"
+                    "s = bpy.context.scene; s.render.engine='BLENDER_EEVEE'; s.render.resolution_x=int(tier['width']); s.render.resolution_y=int(tier['height'])\n"
+                    f"s.frame_start=1; s.frame_end=min({starter_frames}, args.max_frames or {starter_frames})\n"
+                    "Path(args.frames_dir).mkdir(parents=True, exist_ok=True)\n"
+                    "s.render.filepath=str(Path(args.frames_dir)/'frame_'); s.render.image_settings.file_format='PNG'\n"
+                    "bpy.ops.render.render(animation=True)\n",
+                    encoding="utf-8",
+                )
+
+        if req.concept_prompt.strip() and req.start_agent_planning:
+            pdir = project_store.project_dir(pid)
+            chat_data = {
+                "conversation_id": None,
+                "messages": [
+                    {
+                        "id": f"msg_{uuid.uuid4().hex[:10]}",
+                        "role": "user",
+                        "text": req.concept_prompt.strip(),
+                        "job_id": None,
+                        "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    }
+                ],
+            }
+            (pdir / "chat_history.json").write_text(json.dumps(chat_data, indent=2), encoding="utf-8")
+            runner = job_manager.get_runner(pid)
+            runner.enqueue(
+                kind="agent_chat",
+                target_key="chat:director",
+                payload={
+                    "prompt": (
+                        "Follow `cgi-route-engine` and help plan this new CGIStudio project.\n\n"
+                        f"Project: {proj.title} ({pid}), FPS: {proj.fps}\n"
+                        f"Starting concept:\n{req.concept_prompt.strip()}"
+                    )
+                },
+                priority=60,
+            )
+        return proj
+
+    @app.patch("/api/projects/{project_id}/settings", response_model=ProjectSpec)
+    def update_project_settings(project_id: str, req: UpdateProjectSettingsRequest) -> ProjectSpec:
+        try:
+            proj = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        updates = req.model_dump(exclude_none=True)
+        proj = proj.model_copy(update=updates)
+        project_store.save_project(proj)
+        _publish_project_updated(project_id, proj)
+        return proj
+
+    @app.post("/api/projects/import-folder", response_model=ProjectSpec, status_code=201)
+    def import_project_folder(req: ImportFolderRequest) -> ProjectSpec:
+        src = Path(req.folder_path).expanduser().resolve()
+        if not src.exists() or not src.is_dir():
+            raise HTTPException(status_code=400, detail=f"Folder not found: {src}")
+
+        existing_manifest = src / "project.json"
+        if existing_manifest.exists():
+            raw = ProjectSpec.model_validate_json(existing_manifest.read_text(encoding="utf-8"))
+            pid = raw.project_id
+            dst = project_store.project_dir(pid)
+            if not dst.exists():
+                shutil.copytree(src, dst)
+            return project_store.get_project(pid)
+
+        title = (req.title or src.name).strip() or "Imported Project"
+        pid = _slugify_id(title, "import")
+        if (project_store.project_dir(pid) / "project.json").exists():
+            pid = f"{pid}-{uuid.uuid4().hex[:4]}"
+        proj = project_store.create_project(project_id=pid, title=title, fps=req.fps)
+        pdir = project_store.project_dir(pid)
+
+        # Import any 3D models found in folder (top-level or 1 level deep)
+        model_exts = {".blend", ".glb", ".gltf", ".obj", ".fbx"}
+        found: list[Path] = []
+        for candidate in sorted(src.glob("*")):
+            if candidate.is_file() and candidate.suffix.lower() in model_exts:
+                found.append(candidate)
+        for sub in sorted(src.glob("*/*")):
+            if sub.is_file() and sub.suffix.lower() in model_exts:
+                found.append(sub)
+
+        for f in found[:12]:
+            aid = _slugify_id(f.stem, "asset").replace("-", "_")
+            if any(a.id == aid for a in proj.assets):
+                continue
+            adir = pdir / "assets" / aid
+            adir.mkdir(parents=True, exist_ok=True)
+            out_blend = adir / f"{aid}.blend"
+            out_glb = adir / f"{aid}.glb"
+            try:
+                info = _convert_imported_model(f, out_blend, out_glb)
+            except Exception:
+                continue
+            rel_script = _write_imported_asset_builder(adir, aid)
+            proj.assets.append(
+                AssetSpec(
+                    id=aid,
+                    name=f.stem,
+                    kind="character" if info["rigged"] else "prop",
+                    script_path=rel_script,
+                    blend_path=f"assets/{aid}/{aid}.blend",
+                    glb_path=f"assets/{aid}/{aid}.glb",
+                    rigged=bool(info["rigged"]),
+                    source_kind="imported",
+                )
+            )
+        project_store.save_project(proj)
+        return proj
+
+    @app.post("/api/projects/import-model", response_model=ProjectSpec, status_code=201)
+    async def import_model_as_project(
+        file: UploadFile = File(...),
+        title: str | None = Form(default=None),
+        fps: int = Form(default=24),
+    ) -> ProjectSpec:
+        fname = file.filename or "model.glb"
+        ext = Path(fname).suffix.lower()
+        if ext not in (".blend", ".glb", ".gltf", ".obj", ".fbx"):
+            raise HTTPException(status_code=400, detail=f"Unsupported model format '{ext}'.")
+        proj_title = (title or Path(fname).stem).strip() or "Imported Model"
+        pid = _slugify_id(proj_title, "model")
+        if (project_store.project_dir(pid) / "project.json").exists():
+            pid = f"{pid}-{uuid.uuid4().hex[:4]}"
+        proj = project_store.create_project(project_id=pid, title=proj_title, fps=fps)
+        pdir = project_store.project_dir(pid)
+        aid = _slugify_id(Path(fname).stem, "asset").replace("-", "_")
+        adir = pdir / "assets" / aid
+        adir.mkdir(parents=True, exist_ok=True)
+        tmp_in = adir / f".upload_{uuid.uuid4().hex[:6]}{ext}"
+        try:
+            tmp_in.write_bytes(await file.read())
+            info = _convert_imported_model(tmp_in, adir / f"{aid}.blend", adir / f"{aid}.glb")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if tmp_in.exists():
+                tmp_in.unlink(missing_ok=True)
+        rel_script = _write_imported_asset_builder(adir, aid)
+        proj.assets.append(
+            AssetSpec(
+                id=aid,
+                name=Path(fname).stem,
+                kind="character" if info["rigged"] else "prop",
+                script_path=rel_script,
+                blend_path=f"assets/{aid}/{aid}.blend",
+                glb_path=f"assets/{aid}/{aid}.glb",
+                rigged=bool(info["rigged"]),
+                source_kind="imported",
+            )
+        )
+        project_store.save_project(proj)
+        return proj
 
     @app.get("/api/projects/{project_id}", response_model=ProjectSpec)
     def get_project(project_id: str) -> ProjectSpec:
@@ -508,6 +872,282 @@ def create_app(
             )
         return updated_spec
 
+    # --- Shot Editing (Cut / Trim / Reorder / Delete) & Transitions ---
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/cut", response_model=ProjectSpec)
+    def cut_shot(project_id: str, shot_id: str, req: CutShotRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        ordered = sorted(project.shots, key=lambda s: (s.order, s.id))
+        idx = next((i for i, s in enumerate(ordered) if s.id == shot_id), -1)
+        if idx < 0:
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+        target = ordered[idx]
+        eff_frames = max(1, target.duration_frames - target.trim_in_frames - target.trim_out_frames)
+        if req.at_frame <= 0 or req.at_frame >= eff_frames:
+            raise HTTPException(status_code=400, detail="Cut frame must be strictly inside the shot.")
+
+        pdir = project_store.project_dir(project_id)
+        new_id = f"{target.id[:20]}_{uuid.uuid4().hex[:4]}"
+        first = target.model_copy(
+            update={"trim_out_frames": target.trim_out_frames + (eff_frames - req.at_frame)}
+        )
+        second = target.model_copy(
+            update={
+                "id": new_id,
+                "name": f"{target.name} (B)",
+                "trim_in_frames": target.trim_in_frames + req.at_frame,
+                "script_path": f"shots/{new_id}/render_{new_id}.py",
+                "spec_path": f"shots/{new_id}/shot.json",
+            }
+        )
+        src_dir = pdir / "shots" / target.id
+        dst_dir = pdir / "shots" / new_id
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        src_script = src_dir / f"render_{target.id}.py"
+        if src_script.exists():
+            shutil.copy2(src_script, dst_dir / f"render_{new_id}.py")
+        src_spec = src_dir / "shot.json"
+        if src_spec.exists():
+            spec_obj = ShotSpec.model_validate_json(src_spec.read_text(encoding="utf-8"))
+            (dst_dir / "shot.json").write_text(
+                spec_obj.model_copy(update={"shot_id": new_id}).model_dump_json(indent=2),
+                encoding="utf-8",
+            )
+
+        ordered[idx : idx + 1] = [first, second]
+        for order_idx, s in enumerate(ordered, start=1):
+            ordered[order_idx - 1] = s.model_copy(update={"order": order_idx})
+        project.shots = ordered
+        for sc in project.scenes:
+            if sc.id == target.scene_id:
+                sc.shot_ids = [s.id for s in ordered if s.scene_id == sc.id]
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.patch("/api/projects/{project_id}/shots/{shot_id}/edit", response_model=ProjectSpec)
+    def edit_shot_clip(project_id: str, shot_id: str, req: EditShotRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        updates = req.model_dump(exclude_none=True)
+        found = False
+        new_shots: list[ShotSummary] = []
+        for s in project.shots:
+            if s.id == shot_id:
+                found = True
+                ti = updates.get("trim_in_frames", s.trim_in_frames)
+                to = updates.get("trim_out_frames", s.trim_out_frames)
+                if ti + to >= s.duration_frames:
+                    to = max(0, s.duration_frames - ti - 1)
+                updates["trim_in_frames"] = ti
+                updates["trim_out_frames"] = to
+                new_shots.append(s.model_copy(update=updates))
+            else:
+                new_shots.append(s)
+        if not found:
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+
+        new_shots.sort(key=lambda s: (s.order, s.id))
+        project.shots = new_shots
+        for sc in project.scenes:
+            sc.shot_ids = [s.id for s in new_shots if s.scene_id == sc.id]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.post("/api/projects/{project_id}/shots/reorder", response_model=ProjectSpec)
+    def reorder_shots(project_id: str, req: ReorderShotsRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        by_id = {s.id: s for s in project.shots}
+        reordered: list[ShotSummary] = []
+        for sid in req.shot_ids:
+            if sid in by_id and all(x.id != sid for x in reordered):
+                reordered.append(by_id[sid])
+        for s in sorted(project.shots, key=lambda x: (x.order, x.id)):
+            if all(x.id != s.id for x in reordered):
+                reordered.append(s)
+        project.shots = [s.model_copy(update={"order": i}) for i, s in enumerate(reordered, start=1)]
+        for sc in project.scenes:
+            sc.shot_ids = [s.id for s in project.shots if s.scene_id == sc.id]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.delete("/api/projects/{project_id}/shots/{shot_id}", response_model=ProjectSpec)
+    def delete_shot_clip(project_id: str, shot_id: str) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        remaining = [s for s in sorted(project.shots, key=lambda x: (x.order, x.id)) if s.id != shot_id]
+        if len(remaining) == len(project.shots):
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+        project.shots = [s.model_copy(update={"order": i}) for i, s in enumerate(remaining, start=1)]
+        for sc in project.scenes:
+            sc.shot_ids = [sid for sid in sc.shot_ids if sid != shot_id]
+        project.transitions = [
+            t for t in project.transitions if t.from_shot_id != shot_id and t.to_shot_id != shot_id
+        ]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.put("/api/projects/{project_id}/transitions", response_model=ProjectSpec)
+    def upsert_transition(project_id: str, req: UpsertTransitionRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        from_s = next((s for s in project.shots if s.id == req.from_shot_id), None)
+        to_s = next((s for s in project.shots if s.id == req.to_shot_id), None)
+        if from_s is None or to_s is None:
+            raise HTTPException(status_code=404, detail="Transition shot reference not found.")
+
+        tid = req.id or f"tr_{req.from_shot_id}_{req.to_shot_id}"
+        spec = TransitionSpec(
+            id=tid,
+            from_shot_id=req.from_shot_id,
+            to_shot_id=req.to_shot_id,
+            kind=req.kind,
+            duration_frames=req.duration_frames,
+            scene_boundary=(from_s.scene_id != to_s.scene_id),
+        )
+        rest = [
+            t for t in project.transitions
+            if not (t.id == tid or (t.from_shot_id == req.from_shot_id and t.to_shot_id == req.to_shot_id))
+        ]
+        rest.append(spec)
+        project.transitions = rest
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.delete("/api/projects/{project_id}/transitions/{transition_id}", response_model=ProjectSpec)
+    def delete_transition(project_id: str, transition_id: str) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        project.transitions = [t for t in project.transitions if t.id != transition_id]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    # --- Import Human/Existing Asset into Project ---
+
+    @app.post("/api/projects/{project_id}/assets/import", response_model=ProjectSpec, status_code=201)
+    async def import_asset_into_project(
+        project_id: str,
+        file: UploadFile = File(...),
+        name: str | None = Form(default=None),
+        kind: AssetKind = Form(default="prop"),
+        replace_asset_id: str | None = Form(default=None),
+    ) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        fname = file.filename or "asset.glb"
+        ext = Path(fname).suffix.lower()
+        if ext not in (".blend", ".glb", ".gltf", ".obj", ".fbx"):
+            raise HTTPException(status_code=400, detail=f"Unsupported 3D asset format '{ext}'.")
+
+        pdir = project_store.project_dir(project_id)
+        aid = (replace_asset_id or "").strip() or _slugify_id(name or Path(fname).stem, "asset").replace("-", "_")
+        adir = pdir / "assets" / aid
+        adir.mkdir(parents=True, exist_ok=True)
+        out_blend = adir / f"{aid}.blend"
+        out_glb = adir / f"{aid}.glb"
+        tmp_in = adir / f".upload_{uuid.uuid4().hex[:6]}{ext}"
+        try:
+            tmp_in.write_bytes(await file.read())
+            info = _convert_imported_model(tmp_in, out_blend, out_glb)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if tmp_in.exists():
+                tmp_in.unlink(missing_ok=True)
+
+        rel_script = _write_imported_asset_builder(adir, aid)
+        import hashlib as _hl
+
+        glb_hash = f"sha256:{_hl.sha256(out_glb.read_bytes()).hexdigest()}" if out_glb.exists() else None
+        asset_spec = AssetSpec(
+            id=aid,
+            name=(name or Path(fname).stem).strip() or aid,
+            kind=kind,
+            script_path=rel_script,
+            blend_path=f"assets/{aid}/{aid}.blend",
+            glb_path=f"assets/{aid}/{aid}.glb",
+            rigged=bool(info["rigged"]),
+            source_kind="imported",
+            content_hash=glb_hash,
+        )
+        existing_idx = next((i for i, a in enumerate(project.assets) if a.id == aid), -1)
+        if existing_idx >= 0:
+            project.assets[existing_idx] = asset_spec
+        else:
+            project.assets.append(asset_spec)
+
+        # Mark any shots referencing this asset dirty
+        for idx, s in enumerate(project.shots):
+            spec_file = pdir / "shots" / s.id / "shot.json"
+            if spec_file.exists():
+                try:
+                    refs = ShotSpec.model_validate_json(spec_file.read_text(encoding="utf-8")).asset_refs
+                    if aid in refs:
+                        project.shots[idx] = s.model_copy(update={"dirty": True, "status": "dirty"})
+                except Exception:
+                    pass
+
+        _save_project_atomic(pdir, project)
+        event_hub.publish(
+            project_id,
+            {
+                "type": "asset_updated",
+                "project_id": project_id,
+                "asset_id": aid,
+                "glb_path": asset_spec.glb_path,
+                "content_hash": glb_hash,
+            },
+        )
+        _publish_project_updated(project_id, project)
+        return project_spec
+
     @app.patch("/api/projects/{project_id}/shots/{shot_id}/backend", response_model=ShotSummary)
     def update_shot_backend(
         project_id: str,
@@ -539,6 +1179,282 @@ def create_app(
             {"type": "shot_updated", "project_id": project_id, "shot": updated_shot.model_dump()},
         )
         return updated_shot
+
+    # --- Shot Editing (Cut / Trim / Reorder / Delete) & Transitions ---
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/cut", response_model=ProjectSpec)
+    def cut_shot(project_id: str, shot_id: str, req: CutShotRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        ordered = sorted(project.shots, key=lambda s: (s.order, s.id))
+        idx = next((i for i, s in enumerate(ordered) if s.id == shot_id), -1)
+        if idx < 0:
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+        target = ordered[idx]
+        eff_frames = max(1, target.duration_frames - target.trim_in_frames - target.trim_out_frames)
+        if req.at_frame <= 0 or req.at_frame >= eff_frames:
+            raise HTTPException(status_code=400, detail="Cut frame must be strictly inside the shot.")
+
+        pdir = project_store.project_dir(project_id)
+        new_id = f"{target.id[:20]}_{uuid.uuid4().hex[:4]}"
+        first = target.model_copy(
+            update={"trim_out_frames": target.trim_out_frames + (eff_frames - req.at_frame)}
+        )
+        second = target.model_copy(
+            update={
+                "id": new_id,
+                "name": f"{target.name} (B)",
+                "trim_in_frames": target.trim_in_frames + req.at_frame,
+                "script_path": f"shots/{new_id}/render_{new_id}.py",
+                "spec_path": f"shots/{new_id}/shot.json",
+            }
+        )
+        src_dir = pdir / "shots" / target.id
+        dst_dir = pdir / "shots" / new_id
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        src_script = src_dir / f"render_{target.id}.py"
+        if src_script.exists():
+            shutil.copy2(src_script, dst_dir / f"render_{new_id}.py")
+        src_spec = src_dir / "shot.json"
+        if src_spec.exists():
+            spec_obj = ShotSpec.model_validate_json(src_spec.read_text(encoding="utf-8"))
+            (dst_dir / "shot.json").write_text(
+                spec_obj.model_copy(update={"shot_id": new_id}).model_dump_json(indent=2),
+                encoding="utf-8",
+            )
+
+        ordered[idx : idx + 1] = [first, second]
+        for order_idx, s in enumerate(ordered, start=1):
+            ordered[order_idx - 1] = s.model_copy(update={"order": order_idx})
+        project.shots = ordered
+        for sc in project.scenes:
+            if sc.id == target.scene_id:
+                sc.shot_ids = [s.id for s in ordered if s.scene_id == sc.id]
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.patch("/api/projects/{project_id}/shots/{shot_id}/edit", response_model=ProjectSpec)
+    def edit_shot_clip(project_id: str, shot_id: str, req: EditShotRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        updates = req.model_dump(exclude_none=True)
+        found = False
+        new_shots: list[ShotSummary] = []
+        for s in project.shots:
+            if s.id == shot_id:
+                found = True
+                ti = updates.get("trim_in_frames", s.trim_in_frames)
+                to = updates.get("trim_out_frames", s.trim_out_frames)
+                if ti + to >= s.duration_frames:
+                    to = max(0, s.duration_frames - ti - 1)
+                updates["trim_in_frames"] = ti
+                updates["trim_out_frames"] = to
+                new_shots.append(s.model_copy(update=updates))
+            else:
+                new_shots.append(s)
+        if not found:
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+
+        new_shots.sort(key=lambda s: (s.order, s.id))
+        project.shots = new_shots
+        for sc in project.scenes:
+            sc.shot_ids = [s.id for s in new_shots if s.scene_id == sc.id]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.post("/api/projects/{project_id}/shots/reorder", response_model=ProjectSpec)
+    def reorder_shots(project_id: str, req: ReorderShotsRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        by_id = {s.id: s for s in project.shots}
+        reordered: list[ShotSummary] = []
+        for sid in req.shot_ids:
+            if sid in by_id and all(x.id != sid for x in reordered):
+                reordered.append(by_id[sid])
+        for s in sorted(project.shots, key=lambda x: (x.order, x.id)):
+            if all(x.id != s.id for x in reordered):
+                reordered.append(s)
+        project.shots = [s.model_copy(update={"order": i}) for i, s in enumerate(reordered, start=1)]
+        for sc in project.scenes:
+            sc.shot_ids = [s.id for s in project.shots if s.scene_id == sc.id]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.delete("/api/projects/{project_id}/shots/{shot_id}", response_model=ProjectSpec)
+    def delete_shot_clip(project_id: str, shot_id: str) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        remaining = [s for s in sorted(project.shots, key=lambda x: (x.order, x.id)) if s.id != shot_id]
+        if len(remaining) == len(project.shots):
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+        project.shots = [s.model_copy(update={"order": i}) for i, s in enumerate(remaining, start=1)]
+        for sc in project.scenes:
+            sc.shot_ids = [sid for sid in sc.shot_ids if sid != shot_id]
+        project.transitions = [
+            t for t in project.transitions if t.from_shot_id != shot_id and t.to_shot_id != shot_id
+        ]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.put("/api/projects/{project_id}/transitions", response_model=ProjectSpec)
+    def upsert_transition(project_id: str, req: UpsertTransitionRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        from_s = next((s for s in project.shots if s.id == req.from_shot_id), None)
+        to_s = next((s for s in project.shots if s.id == req.to_shot_id), None)
+        if from_s is None or to_s is None:
+            raise HTTPException(status_code=404, detail="Transition shot reference not found.")
+
+        tid = req.id or f"tr_{req.from_shot_id}_{req.to_shot_id}"
+        spec = TransitionSpec(
+            id=tid,
+            from_shot_id=req.from_shot_id,
+            to_shot_id=req.to_shot_id,
+            kind=req.kind,
+            duration_frames=req.duration_frames,
+            scene_boundary=(from_s.scene_id != to_s.scene_id),
+        )
+        rest = [
+            t for t in project.transitions
+            if not (t.id == tid or (t.from_shot_id == req.from_shot_id and t.to_shot_id == req.to_shot_id))
+        ]
+        rest.append(spec)
+        project.transitions = rest
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.delete("/api/projects/{project_id}/transitions/{transition_id}", response_model=ProjectSpec)
+    def delete_transition(project_id: str, transition_id: str) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        project.transitions = [t for t in project.transitions if t.id != transition_id]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    # --- Import Human/Existing Asset into Project ---
+
+    @app.post("/api/projects/{project_id}/assets/import", response_model=ProjectSpec, status_code=201)
+    async def import_asset_into_project(
+        project_id: str,
+        file: UploadFile = File(...),
+        name: str | None = Form(default=None),
+        kind: AssetKind = Form(default="prop"),
+        replace_asset_id: str | None = Form(default=None),
+    ) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        fname = file.filename or "asset.glb"
+        ext = Path(fname).suffix.lower()
+        if ext not in (".blend", ".glb", ".gltf", ".obj", ".fbx"):
+            raise HTTPException(status_code=400, detail=f"Unsupported 3D asset format '{ext}'.")
+
+        pdir = project_store.project_dir(project_id)
+        aid = (replace_asset_id or "").strip() or _slugify_id(name or Path(fname).stem, "asset").replace("-", "_")
+        adir = pdir / "assets" / aid
+        adir.mkdir(parents=True, exist_ok=True)
+        out_blend = adir / f"{aid}.blend"
+        out_glb = adir / f"{aid}.glb"
+        tmp_in = adir / f".upload_{uuid.uuid4().hex[:6]}{ext}"
+        try:
+            tmp_in.write_bytes(await file.read())
+            info = _convert_imported_model(tmp_in, out_blend, out_glb)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if tmp_in.exists():
+                tmp_in.unlink(missing_ok=True)
+
+        rel_script = _write_imported_asset_builder(adir, aid)
+        import hashlib as _hl
+
+        glb_hash = f"sha256:{_hl.sha256(out_glb.read_bytes()).hexdigest()}" if out_glb.exists() else None
+        asset_spec = AssetSpec(
+            id=aid,
+            name=(name or Path(fname).stem).strip() or aid,
+            kind=kind,
+            script_path=rel_script,
+            blend_path=f"assets/{aid}/{aid}.blend",
+            glb_path=f"assets/{aid}/{aid}.glb",
+            rigged=bool(info["rigged"]),
+            source_kind="imported",
+            content_hash=glb_hash,
+        )
+        existing_idx = next((i for i, a in enumerate(project.assets) if a.id == aid), -1)
+        if existing_idx >= 0:
+            project.assets[existing_idx] = asset_spec
+        else:
+            project.assets.append(asset_spec)
+
+        # Mark any shots referencing this asset dirty
+        for idx, s in enumerate(project.shots):
+            spec_file = pdir / "shots" / s.id / "shot.json"
+            if spec_file.exists():
+                try:
+                    refs = ShotSpec.model_validate_json(spec_file.read_text(encoding="utf-8")).asset_refs
+                    if aid in refs:
+                        project.shots[idx] = s.model_copy(update={"dirty": True, "status": "dirty"})
+                except Exception:
+                    pass
+
+        _save_project_atomic(pdir, project)
+        event_hub.publish(
+            project_id,
+            {
+                "type": "asset_updated",
+                "project_id": project_id,
+                "asset_id": aid,
+                "glb_path": asset_spec.glb_path,
+                "content_hash": glb_hash,
+            },
+        )
+        _publish_project_updated(project_id, project)
+        return project_shot
 
     @app.post("/api/projects/{project_id}/render-all", response_model=list[JobRecord], status_code=202)
     def render_all_shots_endpoint(
@@ -713,6 +1629,7 @@ def create_app(
             project_dir=pdir,
             kit_root=resolved_kit_root,
             plugins=plugin_service.discover().plugins,
+            project=project,
         )
         runner = job_manager.get_runner(project_id)
         job = runner.enqueue(
@@ -743,6 +1660,7 @@ def create_app(
         project_id: str,
         file: UploadFile = File(...),
         name: str | None = Form(default=None),
+        channel: AudioChannel = Form(default="main"),
     ) -> dict[str, Any]:
         try:
             project = project_store.get_project(project_id)
@@ -763,7 +1681,7 @@ def create_app(
                 original_filename=file.filename or "audio.wav",
                 name=name,
                 ffmpeg_exe=cfg.paths.ffmpeg_exe,
-            )
+            ).model_copy(update={"channel": channel})
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -873,6 +1791,323 @@ def create_app(
             },
         )
         return updated
+
+    @app.post("/api/projects/{project_id}/audio/{track_id}/cut", response_model=ProjectSpec)
+    def cut_audio_track(project_id: str, track_id: str, req: CutAudioRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        target = next((t for t in project.audio_tracks if t.id == track_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail=f"Audio track '{track_id}' not found.")
+
+        dur = float(target.duration_sec or 0.0)
+        eff_dur = max(0.0, dur - target.trim_in_sec - target.trim_out_sec)
+        local_cut = req.at_sec - target.offset_sec
+        if local_cut <= 0.05 or local_cut >= eff_dur - 0.05:
+            raise HTTPException(status_code=400, detail="Cut position must be inside the trimmed audio clip.")
+
+        first = target.model_copy(update={"trim_out_sec": round(target.trim_out_sec + (eff_dur - local_cut), 4)})
+        second_id = f"{target.id[:24]}_{uuid.uuid4().hex[:4]}"
+        second = target.model_copy(
+            update={
+                "id": second_id,
+                "name": f"{target.name} (pt 2)",
+                "offset_sec": round(target.offset_sec + local_cut, 4),
+                "trim_in_sec": round(target.trim_in_sec + local_cut, 4),
+            }
+        )
+        new_tracks: list[AudioTrackRef] = []
+        for t in project.audio_tracks:
+            if t.id == track_id:
+                new_tracks.extend([first, second])
+            else:
+                new_tracks.append(t)
+        project.audio_tracks = new_tracks
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    # --- Shot Editing (Cut / Trim / Reorder / Delete) & Transitions ---
+
+    @app.post("/api/projects/{project_id}/shots/{shot_id}/cut", response_model=ProjectSpec)
+    def cut_shot(project_id: str, shot_id: str, req: CutShotRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        ordered = sorted(project.shots, key=lambda s: (s.order, s.id))
+        idx = next((i for i, s in enumerate(ordered) if s.id == shot_id), -1)
+        if idx < 0:
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+        target = ordered[idx]
+        eff_frames = max(1, target.duration_frames - target.trim_in_frames - target.trim_out_frames)
+        if req.at_frame <= 0 or req.at_frame >= eff_frames:
+            raise HTTPException(status_code=400, detail="Cut frame must be strictly inside the shot.")
+
+        pdir = project_store.project_dir(project_id)
+        new_id = f"{target.id[:20]}_{uuid.uuid4().hex[:4]}"
+        first = target.model_copy(
+            update={"trim_out_frames": target.trim_out_frames + (eff_frames - req.at_frame)}
+        )
+        second = target.model_copy(
+            update={
+                "id": new_id,
+                "name": f"{target.name} (B)",
+                "trim_in_frames": target.trim_in_frames + req.at_frame,
+                "script_path": f"shots/{new_id}/render_{new_id}.py",
+                "spec_path": f"shots/{new_id}/shot.json",
+            }
+        )
+        src_dir = pdir / "shots" / target.id
+        dst_dir = pdir / "shots" / new_id
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        src_script = src_dir / f"render_{target.id}.py"
+        if src_script.exists():
+            shutil.copy2(src_script, dst_dir / f"render_{new_id}.py")
+        src_spec = src_dir / "shot.json"
+        if src_spec.exists():
+            spec_obj = ShotSpec.model_validate_json(src_spec.read_text(encoding="utf-8"))
+            (dst_dir / "shot.json").write_text(
+                spec_obj.model_copy(update={"shot_id": new_id}).model_dump_json(indent=2),
+                encoding="utf-8",
+            )
+
+        ordered[idx : idx + 1] = [first, second]
+        for order_idx, s in enumerate(ordered, start=1):
+            ordered[order_idx - 1] = s.model_copy(update={"order": order_idx})
+        project.shots = ordered
+        for sc in project.scenes:
+            if sc.id == target.scene_id:
+                sc.shot_ids = [s.id for s in ordered if s.scene_id == sc.id]
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.patch("/api/projects/{project_id}/shots/{shot_id}/edit", response_model=ProjectSpec)
+    def edit_shot_clip(project_id: str, shot_id: str, req: EditShotRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        updates = req.model_dump(exclude_none=True)
+        found = False
+        new_shots: list[ShotSummary] = []
+        for s in project.shots:
+            if s.id == shot_id:
+                found = True
+                ti = updates.get("trim_in_frames", s.trim_in_frames)
+                to = updates.get("trim_out_frames", s.trim_out_frames)
+                if ti + to >= s.duration_frames:
+                    to = max(0, s.duration_frames - ti - 1)
+                updates["trim_in_frames"] = ti
+                updates["trim_out_frames"] = to
+                new_shots.append(s.model_copy(update=updates))
+            else:
+                new_shots.append(s)
+        if not found:
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+
+        new_shots.sort(key=lambda s: (s.order, s.id))
+        project.shots = new_shots
+        for sc in project.scenes:
+            sc.shot_ids = [s.id for s in new_shots if s.scene_id == sc.id]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.post("/api/projects/{project_id}/shots/reorder", response_model=ProjectSpec)
+    def reorder_shots(project_id: str, req: ReorderShotsRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        by_id = {s.id: s for s in project.shots}
+        reordered: list[ShotSummary] = []
+        for sid in req.shot_ids:
+            if sid in by_id and all(x.id != sid for x in reordered):
+                reordered.append(by_id[sid])
+        for s in sorted(project.shots, key=lambda x: (x.order, x.id)):
+            if all(x.id != s.id for x in reordered):
+                reordered.append(s)
+        project.shots = [s.model_copy(update={"order": i}) for i, s in enumerate(reordered, start=1)]
+        for sc in project.scenes:
+            sc.shot_ids = [s.id for s in project.shots if s.scene_id == sc.id]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.delete("/api/projects/{project_id}/shots/{shot_id}", response_model=ProjectSpec)
+    def delete_shot_clip(project_id: str, shot_id: str) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        remaining = [s for s in sorted(project.shots, key=lambda x: (x.order, x.id)) if s.id != shot_id]
+        if len(remaining) == len(project.shots):
+            raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found.")
+        project.shots = [s.model_copy(update={"order": i}) for i, s in enumerate(remaining, start=1)]
+        for sc in project.scenes:
+            sc.shot_ids = [sid for sid in sc.shot_ids if sid != shot_id]
+        project.transitions = [
+            t for t in project.transitions if t.from_shot_id != shot_id and t.to_shot_id != shot_id
+        ]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.put("/api/projects/{project_id}/transitions", response_model=ProjectSpec)
+    def upsert_transition(project_id: str, req: UpsertTransitionRequest) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        from_s = next((s for s in project.shots if s.id == req.from_shot_id), None)
+        to_s = next((s for s in project.shots if s.id == req.to_shot_id), None)
+        if from_s is None or to_s is None:
+            raise HTTPException(status_code=404, detail="Transition shot reference not found.")
+
+        tid = req.id or f"tr_{req.from_shot_id}_{req.to_shot_id}"
+        spec = TransitionSpec(
+            id=tid,
+            from_shot_id=req.from_shot_id,
+            to_shot_id=req.to_shot_id,
+            kind=req.kind,
+            duration_frames=req.duration_frames,
+            scene_boundary=(from_s.scene_id != to_s.scene_id),
+        )
+        rest = [
+            t for t in project.transitions
+            if not (t.id == tid or (t.from_shot_id == req.from_shot_id and t.to_shot_id == req.to_shot_id))
+        ]
+        rest.append(spec)
+        project.transitions = rest
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    @app.delete("/api/projects/{project_id}/transitions/{transition_id}", response_model=ProjectSpec)
+    def delete_transition(project_id: str, transition_id: str) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        project.transitions = [t for t in project.transitions if t.id != transition_id]
+        pdir = project_store.project_dir(project_id)
+        _save_project_atomic(pdir, project)
+        _publish_project_updated(project_id, project)
+        return project
+
+    # --- Import Human/Existing Asset into Project ---
+
+    @app.post("/api/projects/{project_id}/assets/import", response_model=ProjectSpec, status_code=201)
+    async def import_asset_into_project(
+        project_id: str,
+        file: UploadFile = File(...),
+        name: str | None = Form(default=None),
+        kind: AssetKind = Form(default="prop"),
+        replace_asset_id: str | None = Form(default=None),
+    ) -> ProjectSpec:
+        try:
+            project = project_store.get_project(project_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        fname = file.filename or "asset.glb"
+        ext = Path(fname).suffix.lower()
+        if ext not in (".blend", ".glb", ".gltf", ".obj", ".fbx"):
+            raise HTTPException(status_code=400, detail=f"Unsupported 3D asset format '{ext}'.")
+
+        pdir = project_store.project_dir(project_id)
+        aid = (replace_asset_id or "").strip() or _slugify_id(name or Path(fname).stem, "asset").replace("-", "_")
+        adir = pdir / "assets" / aid
+        adir.mkdir(parents=True, exist_ok=True)
+        out_blend = adir / f"{aid}.blend"
+        out_glb = adir / f"{aid}.glb"
+        tmp_in = adir / f".upload_{uuid.uuid4().hex[:6]}{ext}"
+        try:
+            tmp_in.write_bytes(await file.read())
+            info = _convert_imported_model(tmp_in, out_blend, out_glb)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if tmp_in.exists():
+                tmp_in.unlink(missing_ok=True)
+
+        rel_script = _write_imported_asset_builder(adir, aid)
+        import hashlib as _hl
+
+        glb_hash = f"sha256:{_hl.sha256(out_glb.read_bytes()).hexdigest()}" if out_glb.exists() else None
+        asset_spec = AssetSpec(
+            id=aid,
+            name=(name or Path(fname).stem).strip() or aid,
+            kind=kind,
+            script_path=rel_script,
+            blend_path=f"assets/{aid}/{aid}.blend",
+            glb_path=f"assets/{aid}/{aid}.glb",
+            rigged=bool(info["rigged"]),
+            source_kind="imported",
+            content_hash=glb_hash,
+        )
+        existing_idx = next((i for i, a in enumerate(project.assets) if a.id == aid), -1)
+        if existing_idx >= 0:
+            project.assets[existing_idx] = asset_spec
+        else:
+            project.assets.append(asset_spec)
+
+        # Mark any shots referencing this asset dirty
+        for idx, s in enumerate(project.shots):
+            spec_file = pdir / "shots" / s.id / "shot.json"
+            if spec_file.exists():
+                try:
+                    refs = ShotSpec.model_validate_json(spec_file.read_text(encoding="utf-8")).asset_refs
+                    if aid in refs:
+                        project.shots[idx] = s.model_copy(update={"dirty": True, "status": "dirty"})
+                except Exception:
+                    pass
+
+        _save_project_atomic(pdir, project)
+        event_hub.publish(
+            project_id,
+            {
+                "type": "asset_updated",
+                "project_id": project_id,
+                "asset_id": aid,
+                "glb_path": asset_spec.glb_path,
+                "content_hash": glb_hash,
+            },
+        )
+        _publish_project_updated(project_id, project)
+        return project
 
     @app.delete("/api/projects/{project_id}/audio/{track_id}")
     def delete_audio_track(project_id: str, track_id: str) -> dict[str, Any]:
@@ -1100,6 +2335,7 @@ def create_app(
             payload={
                 "annotation_id": packet.annotation_id,
                 "asset_id": req.asset_id,
+                "auto_rebuild": True,
                 "prompt": prompt,
             },
             priority=60,

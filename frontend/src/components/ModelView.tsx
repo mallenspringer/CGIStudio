@@ -5,6 +5,7 @@ import {
   Circle,
   Grid3x3,
   Hammer,
+  PanelTopOpen,
   PenLine,
   Pencil,
   RotateCw,
@@ -12,11 +13,14 @@ import {
   Sun,
   Trash2,
   Undo2,
+  Upload,
   Send,
 } from "lucide-react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import BreakoutAnnotationToolbar from "./BreakoutAnnotationToolbar";
+import { useAnnotationPrefs } from "../hooks/useAnnotationPrefs";
 import type {
   AssetSpec,
   DrawnStroke,
@@ -31,6 +35,7 @@ interface ModelViewProps {
   plugins: PluginManifest[];
   assetCacheBust: Record<string, string>;
   onBuildAsset: (assetId: string) => Promise<void>;
+  onImportAsset: (file: File) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -51,6 +56,7 @@ export default function ModelView({
   plugins,
   assetCacheBust,
   onBuildAsset,
+  onImportAsset,
   onNotify,
 }: ModelViewProps) {
   const [selectedAssetId, setSelectedAssetId] = useState<string>(assets[0]?.id ?? "");
@@ -63,15 +69,17 @@ export default function ModelView({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [stats, setStats] = useState<ModelStats>({ meshes: 0, triangles: 0, bones: 0, materials: 0 });
 
-  // Annotation overlay state
+  // Annotation overlay state (persisted preferences, Brush default)
+  const { prefs, setTool, setColor, setCustomColor, setBreakoutOpen, setBreakoutPos } =
+    useAnnotationPrefs();
+  const { tool, color, customColor, breakoutOpen, breakoutPos } = prefs;
   const [annotating, setAnnotating] = useState(false);
-  const [tool, setTool] = useState<StrokeTool>("arrow");
-  const [color, setColor] = useState("#ef4444");
   const [strokes, setStrokes] = useState<DrawnStroke[]>([]);
   const [instruction, setInstruction] = useState("");
   const [selectedPluginIds, setSelectedPluginIds] = useState<string[]>([]);
   const [authorPlugin, setAuthorPlugin] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const importFileRef = useRef<HTMLInputElement | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -534,16 +542,51 @@ export default function ModelView({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setAnnotating((v) => !v)}
-          className={`flex items-center gap-1.5 rounded px-2.5 py-1 font-medium ${
-            annotating ? "bg-red-500 text-white" : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
-          }`}
-        >
-          <PenLine className="h-3.5 w-3.5" />
-          {annotating ? "Exit Annotate" : "Annotate 3D"}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <input
+            ref={importFileRef}
+            type="file"
+            accept=".blend,.glb,.gltf,.obj,.fbx"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = "";
+              if (f) void onImportAsset(f);
+            }}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => importFileRef.current?.click()}
+            className="flex items-center gap-1.5 rounded border border-zinc-700 bg-zinc-800 px-2.5 py-1 font-medium text-zinc-100 hover:bg-zinc-700"
+            title="Import human-created .blend, .glb, .obj, or .fbx model"
+          >
+            <Upload className="h-3.5 w-3.5 text-cyan-400" />
+            Import Model
+          </button>
+          <button
+            type="button"
+            onClick={() => setBreakoutOpen(!breakoutOpen)}
+            className={`flex items-center gap-1 rounded border px-2 py-1 font-medium ${
+              breakoutOpen
+                ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                : "border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+            }`}
+            title="Toggle floating draggable annotation toolbar"
+          >
+            <PanelTopOpen className="h-3.5 w-3.5" />
+            Bar
+          </button>
+          <button
+            type="button"
+            onClick={() => setAnnotating((v) => !v)}
+            className={`flex items-center gap-1.5 rounded px-2.5 py-1 font-medium ${
+              annotating ? "bg-red-500 text-white" : "bg-amber-500 text-zinc-950 hover:bg-amber-400"
+            }`}
+          >
+            <PenLine className="h-3.5 w-3.5" />
+            {annotating ? "Exit Annotate" : "Annotate 3D"}
+          </button>
+        </div>
       </div>
 
       {/* Viewport */}
@@ -576,6 +619,26 @@ export default function ModelView({
           <div className="absolute inset-x-0 top-12 mx-auto w-fit rounded border border-amber-700/60 bg-amber-950/90 px-4 py-2 text-xs text-amber-100">
             {loadError}
           </div>
+        )}
+
+        {/* Floating draggable breakout toolbar */}
+        {breakoutOpen && (
+          <BreakoutAnnotationToolbar
+            tool={tool}
+            color={color}
+            customColor={customColor}
+            position={breakoutPos}
+            onSelectTool={(t) => {
+              setTool(t);
+              setAnnotating(true);
+            }}
+            onSelectColor={setColor}
+            onPickCustomColor={setCustomColor}
+            onUndo={() => setStrokes((s) => s.slice(0, -1))}
+            onClear={() => setStrokes([])}
+            onMove={setBreakoutPos}
+            onClose={() => setBreakoutOpen(false)}
+          />
         )}
 
         {/* Annotation Composer Drawer */}
@@ -612,8 +675,18 @@ export default function ModelView({
               </div>
               <button
                 type="button"
+                onClick={() => setBreakoutOpen(!breakoutOpen)}
+                className={`ml-auto flex items-center gap-1 rounded border px-2 py-1 text-[11px] ${
+                  breakoutOpen ? "border-amber-400 bg-amber-500/20 text-amber-200" : "border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                }`}
+                title="Open floating breakout toolbar"
+              >
+                <PanelTopOpen className="h-3 w-3" /> Breakout
+              </button>
+              <button
+                type="button"
                 onClick={() => setStrokes((s) => s.slice(0, -1))}
-                className="ml-auto rounded border border-zinc-700 p-1 text-zinc-300 hover:bg-zinc-800"
+                className="rounded border border-zinc-700 p-1 text-zinc-300 hover:bg-zinc-800"
                 title="Undo stroke"
               >
                 <Undo2 className="h-3.5 w-3.5" />

@@ -1,6 +1,14 @@
 /** Phase 0 TypeScript contracts mirroring dev_docs/01_DATA_CONTRACTS.md */
 
 export type AssetKind = "set" | "character" | "prop" | "material";
+export type AssetSourceKind = "procedural" | "imported";
+export type AudioChannel = "main" | "foley" | "dialog" | "music" | "narration";
+export type TransitionKind =
+  | "crossfade"
+  | "fade_black"
+  | "dip_white"
+  | "wipe_left"
+  | "wipe_right";
 export type ShotStatus =
   | "pending"
   | "ready"
@@ -42,6 +50,7 @@ export interface AssetSpec {
   blend_path?: string | null;
   glb_path?: string | null;
   rigged?: boolean;
+  source_kind?: AssetSourceKind;
   content_hash?: string | null;
 }
 
@@ -69,6 +78,8 @@ export interface ShotSummary {
   thumbnails?: Record<string, string[]>;
   content_hash?: string | null;
   render_input_hashes?: Record<string, string>;
+  trim_in_frames?: number;
+  trim_out_frames?: number;
 }
 
 export interface AudioTrackRef {
@@ -81,6 +92,27 @@ export interface AudioTrackRef {
   offset_sec?: number;
   volume?: number;
   muted?: boolean;
+  channel?: AudioChannel;
+  trim_in_sec?: number;
+  trim_out_sec?: number;
+}
+
+export interface TransitionSpec {
+  id: string;
+  from_shot_id: string;
+  to_shot_id: string;
+  kind: TransitionKind;
+  duration_frames: number;
+  scene_boundary?: boolean;
+}
+
+export interface ProjectPreset {
+  id: string;
+  label: string;
+  description: string;
+  fps: number;
+  default_backend: RenderBackendName;
+  active_preview_tier: string;
 }
 
 export interface ProjectSpec {
@@ -90,10 +122,14 @@ export interface ProjectSpec {
   fps: number;
   default_backend: RenderBackendName;
   active_preview_tier: string;
+  concept_prompt?: string;
+  preset_id?: string | null;
+  audio_channels_expanded?: boolean;
   assets: AssetSpec[];
   scenes: SceneSpec[];
   shots: ShotSummary[];
   audio_tracks: AudioTrackRef[];
+  transitions?: TransitionSpec[];
 }
 
 export interface CameraSpec {
@@ -381,4 +417,9 @@ export type WsJobEvent =
       type: "audio_deleted";
       project_id: string;
       track_id: string;
+    }
+  | {
+      type: "project_updated";
+      project_id: string;
+      project: ProjectSpec;
     };

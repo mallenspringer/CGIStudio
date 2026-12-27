@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
+  Blend,
   Circle,
   Download,
   Film,
   Mic,
   MicOff,
+  PanelTopOpen,
   Pause,
   PenLine,
   Pencil,
   Play,
   RefreshCw,
+  Scissors,
   Send,
   SkipBack,
   SkipForward,
@@ -22,9 +25,13 @@ import {
   X,
 } from "lucide-react";
 import AudioTrackRow from "./AudioTrackRow";
+import BreakoutAnnotationToolbar from "./BreakoutAnnotationToolbar";
+import { useAnnotationPrefs } from "../hooks/useAnnotationPrefs";
 import type {
   AnnotationPacket,
   AudioAnalysis,
+  AudioChannel,
+  AudioTrackRef,
   DrawnStroke,
   GradingPreset,
   JobRecord,
@@ -33,6 +40,8 @@ import type {
   SelectedPluginRef,
   ShotSummary,
   StrokeTool,
+  TransitionKind,
+  TransitionSpec,
   VoiceStatusResponse,
   VoiceTranscribeResponse,
 } from "../contracts";
@@ -50,12 +59,28 @@ interface NleViewProps {
   onRenderShot: (shotId: string, tier: string, forceRerender?: boolean) => Promise<void>;
   onRenderAll: (tier: string, forceRerender?: boolean) => Promise<void>;
   onApplyGradingPreset: (shotId: string, presetId: string) => Promise<void>;
-  onChangeShotBackend: (shotId: string, backend: "blender" | "godot") => Promise<void>;
   onExportMp4: (tier: string) => Promise<void>;
-  onUploadAudio: (file: File) => Promise<void>;
+  onUploadAudio: (file: File, channel?: AudioChannel) => Promise<void>;
   onGenerateDemoBeat: () => Promise<void>;
   onToggleAudioMute: (trackId: string, muted: boolean) => Promise<void>;
+  onUpdateAudioTrack: (
+    trackId: string,
+    patch: Partial<Pick<AudioTrackRef, "offset_sec" | "trim_in_sec" | "trim_out_sec" | "channel" | "muted" | "volume">>,
+  ) => Promise<void>;
+  onCutAudioTrack: (trackId: string, atSec: number) => Promise<void>;
   onDeleteAudioTrack: (trackId: string) => Promise<void>;
+  onToggleAudioChannelsExpanded: (expanded: boolean) => Promise<void>;
+  onCutShot: (shotId: string, atFrame: number) => Promise<void>;
+  onEditShot: (shotId: string, patch: { trim_in_frames?: number; trim_out_frames?: number }) => Promise<void>;
+  onReorderShots: (shotIds: string[]) => Promise<void>;
+  onDeleteShot: (shotId: string) => Promise<void>;
+  onUpsertTransition: (
+    fromShotId: string,
+    toShotId: string,
+    kind: TransitionKind,
+    durationFrames: number,
+  ) => Promise<void>;
+  onDeleteTransition: (transitionId: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -149,12 +174,20 @@ export default function NleView({
   onRenderShot,
   onRenderAll,
   onApplyGradingPreset,
-  onChangeShotBackend,
   onExportMp4,
   onUploadAudio,
   onGenerateDemoBeat,
   onToggleAudioMute,
+  onUpdateAudioTrack,
+  onCutAudioTrack,
   onDeleteAudioTrack,
+  onToggleAudioChannelsExpanded,
+  onCutShot,
+  onEditShot,
+  onReorderShots,
+  onDeleteShot,
+  onUpsertTransition,
+  onDeleteTransition,
   onNotify,
 }: NleViewProps) {
   const orderedShots = useMemo(
@@ -164,11 +197,12 @@ export default function NleView({
 
   const shotOffsets = useMemo(() => {
     let acc = 0;
-    const map = new Map<string, { startFrame: number; startSec: number; durationSec: number }>();
+    const map = new Map<string, { startFrame: number; startSec: number; durationSec: number; effFrames: number }>();
     for (const s of orderedShots) {
-      const durationSec = s.duration_frames / project.fps;
-      map.set(s.id, { startFrame: acc, startSec: acc / project.fps, durationSec });
-      acc += s.duration_frames;
+      const effFrames = Math.max(1, s.duration_frames - (s.trim_in_frames ?? 0) - (s.trim_out_frames ?? 0));
+      const durationSec = effFrames / project.fps;
+      map.set(s.id, { startFrame: acc, startSec: acc / project.fps, durationSec, effFrames });
+      acc += effFrames;
     }
     return { map, totalFrames: Math.max(1, acc), totalSec: Math.max(1 / project.fps, acc / project.fps) };
   }, [orderedShots, project.fps]);
@@ -177,11 +211,14 @@ export default function NleView({
   const [playing, setPlaying] = useState(false);
   const [displayGlobalSec, setDisplayGlobalSec] = useState(0);
 
+  // Persistent annotation preferences (Brush default, draggable breakout toolbar)
+  const { prefs, setTool, setColor, setCustomColor, setBreakoutOpen, setBreakoutPos } =
+    useAnnotationPrefs();
+  const { tool, color, customColor, breakoutOpen, breakoutPos } = prefs;
+
   // Annotation overlay state
   const [annotating, setAnnotating] = useState(false);
   const [viewingAnnotation, setViewingAnnotation] = useState<AnnotationPacket | null>(null);
-  const [tool, setTool] = useState<StrokeTool>("arrow");
-  const [color, setColor] = useState("#ef4444");
   const [strokes, setStrokes] = useState<DrawnStroke[]>([]);
   const [instruction, setInstruction] = useState("");
   const [selectedPluginIds, setSelectedPluginIds] = useState<string[]>([]);
@@ -193,6 +230,94 @@ export default function NleView({
   const [voiceTranscript, setVoiceTranscript] = useState<string | null>(null);
   const [voiceRelPath, setVoiceRelPath] = useState<string | null>(null);
   const [forceRerender, setForceRerender] = useState(false);
+
+  // Editorial: drag-to-reorder, trim preview, transition placement/selection
+  const [dragShotId, setDragShotId] = useState<string | null>(null);
+  const [transitionMode, setTransitionMode] = useState(false);
+  const [selectedTransitionId, setSelectedTransitionId] = useState<string | null>(null);
+  const [transitionDrag, setTransitionDrag] = useState<{
+    fromId: string;
+    toId: string;
+    frames: number;
+  } | null>(null);
+  const [shotTrimPreview, setShotTrimPreview] = useState<{
+    id: string;
+    trim_in_frames: number;
+    trim_out_frames: number;
+  } | null>(null);
+  const shotsRowRef = useRef<HTMLDivElement | null>(null);
+
+  const selectedTransition: TransitionSpec | null = useMemo(
+    () => (project.transitions ?? []).find((t) => t.id === selectedTransitionId) ?? null,
+    [project.transitions, selectedTransitionId],
+  );
+
+  const startShotTrim = (
+    e: React.PointerEvent,
+    shot: ShotSummary,
+    side: "in" | "out",
+  ) => {
+    e.stopPropagation();
+    const row = shotsRowRef.current;
+    if (!row) return;
+    const rowW = Math.max(1, row.getBoundingClientRect().width);
+    const startX = e.clientX;
+    const initIn = shot.trim_in_frames ?? 0;
+    const initOut = shot.trim_out_frames ?? 0;
+    const onMove = (ev: PointerEvent) => {
+      const dFrames = Math.round(((ev.clientX - startX) / rowW) * shotOffsets.totalFrames);
+      if (side === "in") {
+        const nextIn = Math.max(0, Math.min(shot.duration_frames - initOut - 2, initIn + dFrames));
+        setShotTrimPreview({ id: shot.id, trim_in_frames: nextIn, trim_out_frames: initOut });
+      } else {
+        const nextOut = Math.max(0, Math.min(shot.duration_frames - initIn - 2, initOut - dFrames));
+        setShotTrimPreview({ id: shot.id, trim_in_frames: initIn, trim_out_frames: nextOut });
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      setShotTrimPreview((cur) => {
+        if (cur && cur.id === shot.id) {
+          void onEditShot(shot.id, {
+            trim_in_frames: cur.trim_in_frames,
+            trim_out_frames: cur.trim_out_frames,
+          });
+        }
+        return null;
+      });
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const startTransitionDrag = (
+    e: React.PointerEvent,
+    fromShot: ShotSummary,
+    toShot: ShotSummary,
+    initialFrames: number,
+  ) => {
+    e.stopPropagation();
+    const row = shotsRowRef.current;
+    if (!row) return;
+    const rowW = Math.max(1, row.getBoundingClientRect().width);
+    const startX = e.clientX;
+    let latestFrames = initialFrames;
+    setTransitionDrag({ fromId: fromShot.id, toId: toShot.id, frames: latestFrames });
+    const onMove = (ev: PointerEvent) => {
+      const dFrames = Math.round((Math.abs(ev.clientX - startX) / rowW) * shotOffsets.totalFrames * 2);
+      latestFrames = Math.max(2, Math.min(96, initialFrames + dFrames));
+      setTransitionDrag({ fromId: fromShot.id, toId: toShot.id, frames: latestFrames });
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      setTransitionDrag(null);
+      void onUpsertTransition(fromShot.id, toShot.id, "crossfade", latestFrames);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -744,6 +869,32 @@ export default function NleView({
           </div>
         )}
 
+        {/* Floating draggable breakout toolbar (upper-right by default) */}
+        {breakoutOpen && (
+          <BreakoutAnnotationToolbar
+            tool={tool}
+            color={color}
+            customColor={customColor}
+            position={breakoutPos}
+            recording={recording}
+            recordingSec={recordingSec}
+            transcribing={transcribing}
+            onSelectTool={(t) => {
+              setTool(t);
+              if (!annotating && videoSrc) {
+                enterAnnotateMode();
+              }
+            }}
+            onSelectColor={setColor}
+            onPickCustomColor={setCustomColor}
+            onToggleVoiceRecord={() => void handleToggleVoiceRecord()}
+            onUndo={() => setStrokes((s) => s.slice(0, -1))}
+            onClear={() => setStrokes([])}
+            onMove={setBreakoutPos}
+            onClose={() => setBreakoutOpen(false)}
+          />
+        )}
+
         {/* Saved Pin Banner */}
         {viewingAnnotation && !annotating && (
           <div className="absolute inset-x-4 top-3 mx-auto flex max-w-xl items-center justify-between gap-3 rounded border border-red-500/60 bg-zinc-950/90 px-3 py-2 text-xs text-zinc-100 shadow-xl">
@@ -812,8 +963,20 @@ export default function NleView({
               </div>
               <button
                 type="button"
+                onClick={() => setBreakoutOpen(!breakoutOpen)}
+                className={`ml-auto flex items-center gap-1 rounded border px-2 py-1 text-[11px] ${
+                  breakoutOpen
+                    ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                    : "border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                }`}
+                title="Open floating draggable breakout toolbar"
+              >
+                <PanelTopOpen className="h-3 w-3" /> Breakout
+              </button>
+              <button
+                type="button"
                 onClick={() => setStrokes((s) => s.slice(0, -1))}
-                className="ml-auto rounded border border-zinc-700 p-1 text-zinc-300 hover:bg-zinc-800"
+                className="rounded border border-zinc-700 p-1 text-zinc-300 hover:bg-zinc-800"
                 title="Undo stroke"
               >
                 <Undo2 className="h-3.5 w-3.5" />
@@ -967,19 +1130,51 @@ export default function NleView({
               {annotating ? "Cancel Annotate" : "Annotate Frame"}
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setBreakoutOpen(!breakoutOpen)}
+            className={`flex items-center gap-1 rounded border px-2 py-1 font-medium ${
+              breakoutOpen
+                ? "border-amber-400 bg-amber-500/20 text-amber-200"
+                : "border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+            }`}
+            title="Show/hide draggable breakout annotation toolbar"
+          >
+            <PanelTopOpen className="h-3 w-3" /> Bar
+          </button>
           {selectedShot && (
-            <select
-              aria-label="Shot Render Backend"
-              value={selectedShot.backend}
-              onChange={(e) =>
-                void onChangeShotBackend(selectedShot.id, e.target.value as "blender" | "godot")
-              }
-              className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
-              title="Choose rendering engine for the active shot (Blender 5.2 or Godot 4.7 Movie Maker)"
-            >
-              <option value="blender">Blender</option>
-              <option value="godot">Godot 4.7</option>
-            </select>
+            <>
+              <button
+                type="button"
+                onClick={() => void onCutShot(selectedShot.id, Math.max(1, localFrame))}
+                className="flex items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-1 hover:bg-zinc-700"
+                title="Cut selected shot at current playhead frame"
+              >
+                <Scissors className="h-3 w-3 text-cyan-300" /> Cut
+              </button>
+              <button
+                type="button"
+                onClick={() => setTransitionMode((v) => !v)}
+                className={`flex items-center gap-1 rounded border px-2 py-1 ${
+                  transitionMode
+                    ? "border-violet-400 bg-violet-500/25 text-violet-100"
+                    : "border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+                }`}
+                title="Click & drag across a shot/scene boundary to add a transition"
+              >
+                <Blend className="h-3 w-3 text-violet-300" /> Transition
+              </button>
+              {orderedShots.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => void onDeleteShot(selectedShot.id)}
+                  className="rounded border border-zinc-700 bg-zinc-800 p-1 text-zinc-400 hover:bg-red-950 hover:text-red-300"
+                  title="Delete selected shot from timeline"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </>
           )}
           {selectedShot && gradingPresets.length > 0 && (
             <select
@@ -1089,39 +1284,190 @@ export default function NleView({
               </div>
             </div>
 
-            {/* Row 2: SHOTS */}
+            {/* Selected Transition Adjuster Bar */}
+            {selectedTransition && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="flex items-center gap-2 rounded border border-violet-500/50 bg-violet-950/40 px-2.5 py-1 text-[11px] text-violet-100"
+              >
+                <Blend className="h-3.5 w-3.5 text-violet-300" />
+                <span className="font-mono text-[10px]">
+                  {selectedTransition.from_shot_id} → {selectedTransition.to_shot_id}
+                </span>
+                <select
+                  value={selectedTransition.kind}
+                  onChange={(e) =>
+                    void onUpsertTransition(
+                      selectedTransition.from_shot_id,
+                      selectedTransition.to_shot_id,
+                      e.target.value as TransitionKind,
+                      selectedTransition.duration_frames,
+                    )
+                  }
+                  className="rounded border border-violet-500/40 bg-zinc-950 px-1.5 py-0.5 text-[10px]"
+                >
+                  <option value="crossfade">Crossfade</option>
+                  <option value="fade_black">Fade to Black</option>
+                  <option value="dip_white">Dip to White</option>
+                  <option value="wipe_left">Wipe Left</option>
+                  <option value="wipe_right">Wipe Right</option>
+                </select>
+                <label className="flex items-center gap-1 font-mono text-[10px]">
+                  <span>{(selectedTransition.duration_frames / project.fps).toFixed(2)}s</span>
+                  <input
+                    type="range"
+                    min={2}
+                    max={96}
+                    value={selectedTransition.duration_frames}
+                    onChange={(e) =>
+                      void onUpsertTransition(
+                        selectedTransition.from_shot_id,
+                        selectedTransition.to_shot_id,
+                        selectedTransition.kind,
+                        Number(e.target.value),
+                      )
+                    }
+                    className="w-24 accent-violet-400"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void onDeleteTransition(selectedTransition.id);
+                    setSelectedTransitionId(null);
+                  }}
+                  className="ml-auto rounded border border-red-800/70 px-1.5 py-0.5 text-[10px] text-red-300 hover:bg-red-950"
+                >
+                  Remove
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedTransitionId(null)}
+                  className="rounded p-0.5 hover:bg-violet-900/50"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            )}
+
+            {/* Row 2: SHOTS (drag body to reorder, drag edges to trim, drag boundaries for transitions) */}
             <div className="flex h-10 items-center gap-2">
               <span className="w-[68px] shrink-0 font-mono text-[10px] font-semibold tracking-wider text-zinc-400">
                 SHOTS
               </span>
-              <div className="flex h-full flex-1 gap-0.5">
-                {orderedShots.map((shot) => {
-                  const pct = (shot.duration_frames / shotOffsets.totalFrames) * 100;
+              <div ref={shotsRowRef} className="relative flex h-full flex-1 gap-0.5">
+                {orderedShots.map((shot, idx) => {
+                  const preview = shotTrimPreview?.id === shot.id ? shotTrimPreview : null;
+                  const tIn = preview ? preview.trim_in_frames : shot.trim_in_frames ?? 0;
+                  const tOut = preview ? preview.trim_out_frames : shot.trim_out_frames ?? 0;
+                  const effFrames = Math.max(1, shot.duration_frames - tIn - tOut);
+                  const pct = (effFrames / shotOffsets.totalFrames) * 100;
                   const active = selectedShot?.id === shot.id;
                   const runPct = runningProgressByShot.get(shot.id);
+                  const nextShot = idx < orderedShots.length - 1 ? orderedShots[idx + 1] : null;
+                  const existingTr = nextShot
+                    ? (project.transitions ?? []).find(
+                        (t) => t.from_shot_id === shot.id && t.to_shot_id === nextShot.id,
+                      ) ?? null
+                    : null;
+                  const dragPreviewTr =
+                    nextShot &&
+                    transitionDrag &&
+                    transitionDrag.fromId === shot.id &&
+                    transitionDrag.toId === nextShot.id
+                      ? transitionDrag.frames
+                      : null;
+
                   return (
-                    <button
+                    <div
                       key={shot.id}
-                      type="button"
+                      draggable={!transitionMode}
+                      onDragStart={() => setDragShotId(shot.id)}
+                      onDragOver={(ev) => {
+                        if (dragShotId && dragShotId !== shot.id) ev.preventDefault();
+                      }}
+                      onDrop={(ev) => {
+                        ev.preventDefault();
+                        if (!dragShotId || dragShotId === shot.id) return;
+                        const ids = orderedShots.map((s) => s.id);
+                        const fromIdx = ids.indexOf(dragShotId);
+                        const toIdx = ids.indexOf(shot.id);
+                        if (fromIdx >= 0 && toIdx >= 0) {
+                          ids.splice(fromIdx, 1);
+                          ids.splice(toIdx, 0, dragShotId);
+                          void onReorderShots(ids);
+                        }
+                        setDragShotId(null);
+                      }}
                       onClick={(ev) => {
                         ev.stopPropagation();
                         setViewingAnnotation(null);
                         setSelectedShotId(shot.id);
                       }}
                       style={{ width: `${pct}%` }}
-                      className={`relative flex h-full flex-col justify-center overflow-hidden rounded border px-2 text-left text-[10px] transition ${
+                      className={`group relative flex h-full cursor-pointer flex-col justify-center overflow-visible rounded border px-2 text-left text-[10px] transition ${
                         active
                           ? "border-amber-400 bg-amber-500/20 text-zinc-100"
                           : "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500"
                       }`}
                     >
+                      {/* Left & Right trim handles */}
+                      <div
+                        onPointerDown={(e) => startShotTrim(e, shot, "in")}
+                        className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-ew-resize bg-amber-400/0 hover:bg-amber-400/70"
+                        title="Drag to trim shot start"
+                      />
+                      <div
+                        onPointerDown={(e) => startShotTrim(e, shot, "out")}
+                        className="absolute inset-y-0 right-0 z-10 w-1.5 cursor-ew-resize bg-amber-400/0 hover:bg-amber-400/70"
+                        title="Drag to trim shot end"
+                      />
+
                       <span className="truncate font-semibold">{shot.name}</span>
                       <span className="truncate font-mono text-[9px] text-zinc-400">
-                        {(shot.duration_frames / project.fps).toFixed(1)}s ·{" "}
+                        {(effFrames / project.fps).toFixed(1)}s ·{" "}
                         {shot.backend === "godot" ? "godot · " : ""}
                         {runPct !== undefined ? `${Math.round(runPct * 100)}%` : shot.status}
                       </span>
-                    </button>
+
+                      {/* Boundary transition pill / drag handle */}
+                      {nextShot && (existingTr || transitionMode || dragPreviewTr !== null) && (
+                        <button
+                          type="button"
+                          onPointerDown={(e) => {
+                            if (transitionMode) {
+                              startTransitionDrag(e, shot, nextShot, existingTr?.duration_frames ?? 12);
+                            }
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (existingTr) {
+                              setSelectedTransitionId(existingTr.id);
+                            } else if (transitionMode) {
+                              void onUpsertTransition(shot.id, nextShot.id, "crossfade", 12);
+                            }
+                          }}
+                          title={
+                            transitionMode
+                              ? "Click & drag horizontally to set transition duration"
+                              : `Edit ${existingTr?.kind} transition`
+                          }
+                          className={`absolute -right-3 top-1/2 z-30 -translate-y-1/2 rounded border px-1 py-0.5 font-mono text-[8px] shadow ${
+                            transitionMode
+                              ? "cursor-ew-resize border-violet-300 bg-violet-600 text-white"
+                              : selectedTransitionId === existingTr?.id
+                                ? "border-white bg-violet-500 text-white"
+                                : "border-violet-400/70 bg-violet-950/95 text-violet-200 hover:bg-violet-800"
+                          }`}
+                        >
+                          {dragPreviewTr !== null
+                            ? `${(dragPreviewTr / project.fps).toFixed(1)}s`
+                            : existingTr
+                              ? `${existingTr.kind === "fade_black" ? "blk" : existingTr.kind === "dip_white" ? "wht" : existingTr.kind === "crossfade" ? "xf" : "wp"} ${(existingTr.duration_frames / project.fps).toFixed(1)}s`
+                              : "+"}
+                        </button>
+                      )}
+                    </div>
                   );
                 })}
               </div>
@@ -1205,9 +1551,14 @@ export default function NleView({
               tracks={project.audio_tracks}
               analyses={audioAnalyses}
               totalSec={shotOffsets.totalSec}
+              playheadSec={displayGlobalSec}
+              expanded={Boolean(project.audio_channels_expanded)}
+              onToggleExpanded={onToggleAudioChannelsExpanded}
               onUploadAudio={onUploadAudio}
               onGenerateDemoBeat={onGenerateDemoBeat}
               onToggleMute={onToggleAudioMute}
+              onUpdateTrack={onUpdateAudioTrack}
+              onCutTrack={onCutAudioTrack}
               onDeleteTrack={onDeleteAudioTrack}
             />
           </div>

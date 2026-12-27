@@ -66,7 +66,7 @@ def seed_crow_in_the_saloon(project_store: ProjectStore, repo_root: Path) -> Pro
         src = templates_dir / Path(asset.script_path).name
         dst = pdir / asset.script_path
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if src.exists():
+        if src.exists() and not dst.exists():
             shutil.copy2(src, dst)
         if asset.id in existing_assets and existing_assets[asset.id].content_hash:
             asset = asset.model_copy(update={"content_hash": existing_assets[asset.id].content_hash})

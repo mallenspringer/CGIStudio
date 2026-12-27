@@ -137,6 +137,15 @@ def extract_shot_thumbnails(
     return written
 
 
+_XFADE_MAP = {
+    "crossfade": "fade",
+    "fade_black": "fadeblack",
+    "dip_white": "fadewhite",
+    "wipe_left": "wipeleft",
+    "wipe_right": "wiperight",
+}
+
+
 def assemble_project_mp4(
     clip_paths: list[Path],
     out_mp4: Path,
@@ -144,9 +153,12 @@ def assemble_project_mp4(
     height: int,
     fps: int = 24,
     ffmpeg_exe: str = "ffmpeg",
-    audio_tracks: list[tuple[Path, float, float]] | None = None,
+    audio_tracks: list[tuple[Any, ...]] | None = None,
+    shot_trims: list[tuple[int, int]] | None = None,
+    transitions: list[tuple[int, str, float]] | None = None,
+    ffprobe_exe: str = "ffprobe",
 ) -> Path:
-    """Concatenate ordered shot clips (and optionally mix audio tracks) into a normalized H.264 MP4."""
+    """Concatenate ordered shot clips (with optional trims, xfade transitions, and audio) into an H.264 MP4."""
     if not clip_paths:
         raise ValueError("Cannot export project MP4 with zero clips.")
 
@@ -157,31 +169,102 @@ def assemble_project_mp4(
     for clip in clip_paths:
         cmd.extend(["-i", str(clip)])
 
-    valid_audio = [
-        (Path(p), float(offset_sec), float(volume))
-        for p, offset_sec, volume in (audio_tracks or [])
-        if Path(p).exists()
-    ]
-    for wav_path, _offset, _vol in valid_audio:
+    # Normalize audio tuples: accept (wav, offset, vol) or (wav, offset, vol, trim_in, trim_out)
+    valid_audio: list[tuple[Path, float, float, float, float]] = []
+    for entry in audio_tracks or []:
+        wav_p = Path(entry[0])
+        if not wav_p.exists():
+            continue
+        offset_sec = float(entry[1]) if len(entry) > 1 else 0.0
+        volume = float(entry[2]) if len(entry) > 2 else 1.0
+        trim_in_s = float(entry[3]) if len(entry) > 3 else 0.0
+        trim_out_s = float(entry[4]) if len(entry) > 4 else 0.0
+        valid_audio.append((wav_p, offset_sec, volume, trim_in_s, trim_out_s))
+    for wav_path, *_rest in valid_audio:
         cmd.extend(["-i", str(wav_path)])
 
-    filter_parts: list[str] = []
-    concat_inputs: list[str] = []
-    for i in range(len(clip_paths)):
-        filter_parts.append(
-            f"[{i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps},setsar=1,format=yuv420p[v{i}]"
-        )
-        concat_inputs.append(f"[v{i}]")
+    # Determine effective durations when trimming or computing xfade offsets
+    trans_map: dict[int, tuple[str, float]] = {}
+    for b_idx, kind, dur_sec in transitions or []:
+        if 0 <= b_idx < len(clip_paths) - 1 and dur_sec > 0.0:
+            trans_map[int(b_idx)] = (str(kind), float(dur_sec))
 
-    filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(clip_paths)}:v=1:a=0[outv]")
+    need_durations = bool(trans_map) or any(ti > 0 or to > 0 for ti, to in (shot_trims or []))
+    clip_durations: list[float] = []
+    clip_frame_counts: list[int] = []
+    if need_durations:
+        for i, clip in enumerate(clip_paths):
+            try:
+                info = probe_video(clip, ffprobe_exe)
+                stream = (info.get("streams") or [{}])[0]
+                n_frames = int(stream.get("nb_read_frames") or 0)
+            except Exception:
+                n_frames = 0
+            clip_frame_counts.append(n_frames)
+            t_in, t_out = shot_trims[i] if (shot_trims and i < len(shot_trims)) else (0, 0)
+            eff_frames = max(1, n_frames - t_in - t_out) if n_frames > 0 else max(1, fps)
+            clip_durations.append(eff_frames / float(max(1, fps)))
+
+    filter_parts: list[str] = []
+    for i in range(len(clip_paths)):
+        t_in, t_out = shot_trims[i] if (shot_trims and i < len(shot_trims)) else (0, 0)
+        chain = f"[{i}:v]"
+        if (t_in > 0 or t_out > 0) and clip_frame_counts:
+            n_frames = clip_frame_counts[i]
+            if n_frames > 0:
+                end_f = max(t_in + 1, n_frames - t_out)
+                chain += f"trim=start_frame={t_in}:end_frame={end_f},setpts=PTS-STARTPTS,"
+            elif t_in > 0:
+                chain += f"trim=start_frame={t_in},setpts=PTS-STARTPTS,"
+        chain += (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,fps={fps},setsar=1,format=yuv420p"
+        )
+        if trans_map:
+            chain += ",settb=AVTB"
+        filter_parts.append(f"{chain}[v{i}]")
+
+    if trans_map and len(clip_paths) > 1:
+        # Chain pairwise xfade transitions; zero-duration boundaries use tiny 1-frame fade
+        prev_label = "[v0]"
+        acc_dur = clip_durations[0]
+        for i in range(len(clip_paths) - 1):
+            next_label = f"[v{i + 1}]"
+            out_label = "[outv]" if i == len(clip_paths) - 2 else f"[vx{i}]"
+            kind, req_dur = trans_map.get(i, ("crossfade", 1.0 / float(max(1, fps))))
+            xfade_name = _XFADE_MAP.get(kind, "fade")
+            max_dur = max(0.04, min(acc_dur, clip_durations[i + 1]) * 0.85)
+            eff_dur = min(max(0.04, req_dur), max_dur)
+            offset = max(0.0, acc_dur - eff_dur)
+            filter_parts.append(
+                f"{prev_label}{next_label}xfade=transition={xfade_name}:duration={eff_dur:.4f}:offset={offset:.4f}{out_label}"
+            )
+            acc_dur = acc_dur + clip_durations[i + 1] - eff_dur
+            prev_label = out_label
+    else:
+        concat_inputs = "".join(f"[v{i}]" for i in range(len(clip_paths)))
+        filter_parts.append(f"{concat_inputs}concat=n={len(clip_paths)}:v=1:a=0[outv]")
 
     if valid_audio:
         n_video = len(clip_paths)
         audio_labels: list[str] = []
-        for idx, (_wav, offset_sec, volume) in enumerate(valid_audio):
+        for idx, (_wav, offset_sec, volume, trim_in_s, trim_out_s) in enumerate(valid_audio):
             delay_ms = int(round(max(0.0, offset_sec) * 1000.0))
-            chain = f"[{n_video + idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,volume={volume:.4f}"
+            chain = f"[{n_video + idx}:a]"
+            if trim_in_s > 0.0 or trim_out_s > 0.0:
+                end_part = ""
+                if trim_out_s > 0.0:
+                    # Probe audio duration safely via wave if possible
+                    try:
+                        import wave
+                        with wave.open(str(_wav), "rb") as wf:
+                            wav_dur = wf.getnframes() / float(max(1, wf.getframerate()))
+                        end_sec = max(trim_in_s + 0.05, wav_dur - trim_out_s)
+                        end_part = f":end={end_sec:.4f}"
+                    except Exception:
+                        pass
+                chain += f"atrim=start={trim_in_s:.4f}{end_part},asetpts=PTS-STARTPTS,"
+            chain += f"aformat=sample_rates=44100:channel_layouts=stereo,volume={volume:.4f}"
             if delay_ms > 0:
                 chain += f",adelay={delay_ms}|{delay_ms}"
             out_label = "[outa]" if len(valid_audio) == 1 else f"[a{idx}]"
