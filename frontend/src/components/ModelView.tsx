@@ -95,6 +95,16 @@ export default function ModelView({
   const boundsSizeRef = useRef<number>(3);
   const turntableRef = useRef(false);
   const activeStrokeRef = useRef<DrawnStroke | null>(null);
+  const showSkeletonRef = useRef(showSkeleton);
+  const wireframeRef = useRef(wireframe);
+
+  useEffect(() => {
+    showSkeletonRef.current = showSkeleton;
+  }, [showSkeleton]);
+
+  useEffect(() => {
+    wireframeRef.current = wireframe;
+  }, [wireframe]);
 
   const selectedAsset = assets.find((a) => a.id === selectedAssetId) ?? assets[0] ?? null;
 
@@ -109,9 +119,21 @@ export default function ModelView({
   }, [turntable, annotating]);
 
   useEffect(() => {
-    if (controlsRef.current) {
-      controlsRef.current.enabled = !annotating;
-    }
+    const ctrl = controlsRef.current;
+    if (!ctrl) return;
+    // Keep zoom, pan, and middle-mouse orbit active even while drawing annotations with left-click
+    ctrl.enabled = true;
+    ctrl.mouseButtons = annotating
+      ? {
+          LEFT: null as unknown as THREE.MOUSE,
+          MIDDLE: THREE.MOUSE.ROTATE,
+          RIGHT: THREE.MOUSE.PAN,
+        }
+      : {
+          LEFT: THREE.MOUSE.ROTATE,
+          MIDDLE: THREE.MOUSE.DOLLY,
+          RIGHT: THREE.MOUSE.PAN,
+        };
   }, [annotating]);
 
   const applyCameraPreset = useCallback((preset: CameraPreset) => {
@@ -185,6 +207,15 @@ export default function ModelView({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
+    controls.enableRotate = true;
+    controls.enablePan = true;
+    controls.enableZoom = true;
+    controls.screenSpacePanning = true;
+    controls.minDistance = 0.2;
+    controls.maxDistance = 120;
+    controls.rotateSpeed = 0.85;
+    controls.zoomSpeed = 1.15;
+    controls.panSpeed = 0.9;
     controlsRef.current = controls;
 
     const grid = new THREE.GridHelper(16, 16, 0x52525b, 0x27272a);
@@ -312,13 +343,13 @@ export default function ModelView({
             for (const m of mats) {
               matSet.add(m);
               if (m && "wireframe" in m) {
-                (m as THREE.MeshStandardMaterial).wireframe = wireframe;
+                (m as THREE.MeshStandardMaterial).wireframe = wireframeRef.current;
               }
             }
           }
           if (child instanceof THREE.SkinnedMesh) {
             const helper = new THREE.SkeletonHelper(child.skeleton.bones[0] ?? obj);
-            helper.visible = showSkeleton;
+            helper.visible = showSkeletonRef.current;
             scene.add(helper);
             skeletonHelpersRef.current.push(helper);
           }
@@ -354,7 +385,7 @@ export default function ModelView({
     return () => {
       cancelled = true;
     };
-  }, [projectId, selectedAsset, assetCacheBust, applyCameraPreset, showSkeleton, wireframe]);
+  }, [projectId, selectedAsset, assetCacheBust, applyCameraPreset]);
 
   // Redraw annotation strokes on overlay canvas
   const redrawOverlay = useCallback(
@@ -430,6 +461,14 @@ export default function ModelView({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!annotating) return;
+    if (e.button !== 0) {
+      // Forward middle/right button drags to Three.js canvas for orbit/pan while annotating
+      const dom = rendererRef.current?.domElement;
+      if (dom) {
+        dom.dispatchEvent(new PointerEvent("pointerdown", e.nativeEvent));
+      }
+      return;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
     const p = toNormPoint(e);
     activeStrokeRef.current = { tool, color, width: 3.5, points: [p] };
@@ -437,7 +476,14 @@ export default function ModelView({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!annotating || !activeStrokeRef.current) return;
+    if (!annotating) return;
+    if (!activeStrokeRef.current) {
+      const dom = rendererRef.current?.domElement;
+      if (dom && e.buttons !== 0) {
+        dom.dispatchEvent(new PointerEvent("pointermove", e.nativeEvent));
+      }
+      return;
+    }
     const p = toNormPoint(e);
     const cur = activeStrokeRef.current;
     if (cur.tool === "pen") {
@@ -448,8 +494,24 @@ export default function ModelView({
     redrawOverlay(strokes, cur);
   };
 
-  const handlePointerUp = () => {
-    if (!activeStrokeRef.current) return;
+  const handleOverlayWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    if (!annotating) return;
+    const dom = rendererRef.current?.domElement;
+    if (dom) {
+      dom.dispatchEvent(new WheelEvent("wheel", e.nativeEvent));
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!activeStrokeRef.current) {
+      if (annotating) {
+        const dom = rendererRef.current?.domElement;
+        if (dom) {
+          dom.dispatchEvent(new PointerEvent("pointerup", e.nativeEvent));
+        }
+      }
+      return;
+    }
     const finished = activeStrokeRef.current;
     activeStrokeRef.current = null;
     setStrokes((prev) => [...prev, finished]);
@@ -600,6 +662,10 @@ export default function ModelView({
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onWheel={handleOverlayWheel}
+          onContextMenu={(e) => {
+            if (annotating) e.preventDefault();
+          }}
         />
 
         {/* Stats Badge */}
@@ -608,6 +674,13 @@ export default function ModelView({
           <span>Tris: {stats.triangles.toLocaleString()}</span>
           <span>Bones: {stats.bones}</span>
           <span>Mats: {stats.materials}</span>
+        </div>
+
+        {/* Navigation Controls Hint */}
+        <div className="pointer-events-none absolute bottom-3 left-3 rounded bg-zinc-950/75 px-2 py-1 font-mono text-[10px] text-zinc-400 backdrop-blur">
+          {annotating
+            ? "LMB Draw · MMB Orbit · RMB Pan · Scroll Zoom"
+            : "LMB Orbit · RMB Pan · Scroll Zoom"}
         </div>
 
         {loading && (
