@@ -9,6 +9,7 @@
     "whisper_cli_exe": "whisper-cli",
     "whisper_model_path": "tools/whisper/ggml-base.en.bin",
     "cgi_studio_kit_root": "C:\\Users\\Michael\\Documents\\00 - apps\\cgi-studio-kit",
+    "game_studio_kit_root": "C:\\Users\\Michael\\Documents\\00 - apps\\game-studio-kit",
     "projects_root": "~/CGIProjects"
   },
   "server": {

@@ -23,10 +23,50 @@ class AgyRunResult:
 class AgyWorker:
     """Runs headless prompts through `agy -p --output-format stream-json` (never API keys)."""
 
-    def __init__(self, agy_exe: str, kit_root: Path, mock_mode: bool = False) -> None:
+    def __init__(
+        self,
+        agy_exe: str,
+        kit_root: Path,
+        mock_mode: bool = False,
+        extra_dirs: list[Path] | None = None,
+    ) -> None:
         self.agy_exe = agy_exe
         self.kit_root = Path(kit_root)
         self.mock_mode = mock_mode
+        self.extra_dirs = [Path(d) for d in (extra_dirs or [])]
+
+    def build_command(
+        self,
+        prompt: str,
+        conversation_id: str | None = None,
+        timeout_sec: int = 600,
+        unattended: bool = False,
+    ) -> list[str]:
+        cmd = [
+            self.agy_exe,
+            "--add-dir",
+            str(self.kit_root),
+        ]
+        for extra in self.extra_dirs:
+            if extra.exists() and extra.resolve() != self.kit_root.resolve():
+                cmd.extend(["--add-dir", str(extra)])
+        cmd.extend(
+            [
+                "-p",
+                prompt,
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "accept-edits",
+                "--print-timeout",
+                f"{timeout_sec}s",
+            ]
+        )
+        if unattended:
+            cmd.append("--dangerously-skip-permissions")
+        if conversation_id:
+            cmd.extend(["--conversation", conversation_id])
+        return cmd
 
     def run_prompt(
         self,
@@ -58,23 +98,12 @@ class AgyWorker:
                 conversation_id=mock_event["conversation_id"],
             )
 
-        cmd = [
-            self.agy_exe,
-            "--add-dir",
-            str(self.kit_root),
-            "-p",
-            prompt,
-            "--output-format",
-            "stream-json",
-            "--mode",
-            "accept-edits",
-            "--print-timeout",
-            f"{timeout_sec}s",
-        ]
-        if unattended:
-            cmd.append("--dangerously-skip-permissions")
-        if conversation_id:
-            cmd.extend(["--conversation", conversation_id])
+        cmd = self.build_command(
+            prompt=prompt,
+            conversation_id=conversation_id,
+            timeout_sec=timeout_sec,
+            unattended=unattended,
+        )
 
         proc = subprocess.Popen(
             cmd,

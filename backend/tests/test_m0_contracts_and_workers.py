@@ -190,6 +190,19 @@ def test_agy_worker_mock_mode(tmp_path: Path) -> None:
     assert res.conversation_id == "mock_conv_001"
     assert len(logs) == 1
 
+    if cfg.paths.game_studio_kit_root:
+        game_kit = Path(cfg.paths.game_studio_kit_root)
+        w2 = AgyWorker(
+            cfg.paths.agy_cli_exe,
+            Path(cfg.paths.cgi_studio_kit_root),
+            extra_dirs=[game_kit],
+        )
+        cmd = w2.build_command("Test prompt")
+        add_dirs = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--add-dir"]
+        assert str(Path(cfg.paths.cgi_studio_kit_root)) in add_dirs
+        if game_kit.exists():
+            assert str(game_kit) in add_dirs
+
 
 def test_api_health_and_tiers() -> None:
     cfg = load_studio_config(default_repo_root())

@@ -261,10 +261,16 @@ class ProjectJobRunner:
             is_author_job = job.kind == "agent_author_plugin" or bool(payload.get("author_plugin_request", False))
             manifests_before = self._snapshot_plugin_manifests() if is_author_job else {}
 
+            extra_dirs = (
+                [Path(self.config.paths.game_studio_kit_root)]
+                if self.config.paths.game_studio_kit_root
+                else []
+            )
             worker = AgyWorker(
                 self.config.paths.agy_cli_exe,
                 self._kit_root,
                 mock_mode=use_mock,
+                extra_dirs=extra_dirs,
             )
             try:
                 res = worker.run_prompt(
